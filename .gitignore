@@ -1,13 +1,9 @@
-# Python-generated files
-__pycache__/
-*.py[oc]
-build/
+node_modules/
 dist/
-wheels/
-*.egg-info
-
-# Virtual environments
-.venv
-
-# Database (auto-created at runtime)
+.env
+.venv/
+__pycache__/
 *.db
+*.db-journal
+*.db-shm
+*.db-wal

@@ -1,153 +1,66 @@
-#  BingeTracker MCP
-A remote **Model Context Protocol (MCP)** server that lets AI assistants manage your personal watchlist — track shows, movies, anime, and more through natural conversation.
-Built with [FastMCP](https://github.com/jlowin/fastmcp) and SQLite.
+# BingeTracker MCP
 
-> 🌐 **Cloud Deployment:** `https://bingetracker.fastmcp.app/mcp`
+Manage a personal watchlist from an MCP client. Add titles, track the last episode you watched, rate movies and series, and search your list. BingeTracker runs on Node.js and stores your list in SQLite.
 
-          (Use the process mentioned below to use it)
+## Run locally
 
----
-## What It Does
-BingeTracker exposes a set of tools over MCP that any compatible AI client (Claude, Cursor, etc.) can call to:
-- **Add** shows, movies, anime, or documentaries to your list
-- **Update** watch progress (season & episode)
-- **Rate** anything on a 0–10 scale
-- **View & filter** your list by status, genre, or media type
-- **Browse genres** for each media category
+Use Node.js 22.16 or newer. From the project directory:
 
-All data is stored locally in a SQLite database that gets created automatically on first run.
-
----
-## Available Tools
-| Tool | Description |
-|------|-------------|
-| `get_genres` | List valid genres for a given media type |
-| `add_show` | Add a new title to your watchlist |
-| `update_progress` | Update season/episode and status |
-| `rate_show` | Rate a title from 0 to 10 |
-| `my_list` | View your full list with optional filters |
-
-### Resource
-| URI | Description |
-|-----|-------------|
-| `binge://categories` | Returns the full genre taxonomy as JSON |
-
----
-## Supported Categories
-| Media Type | Genres |
-|------------|--------|
-| **Anime** | shonen, seinen, shojo, isekai, mecha, slice_of_life, sports, psychological_thriller, romance, cyberpunk, classic_90s, movie_adaptation |
-| **TV Series** | sci_fi_fantasy, crime_mystery, sitcom_comedy, k_drama, historical_drama, tech_dystopia, horror_supernatural, action_adventure, political_drama, reality_trash, limited_series |
-| **Movies** | blockbuster_action, sci_fi, horror_slasher, psychological_horror, rom_com, indie_arthouse, biopic, war_history, mystery_noir, animated_feature, mcu_dc_superhero |
-| **Western Animation** | adult_animation, superhero_animated, sci_fi_animated, childhood_nostalgia, experimental |
-| **Documentary** | tech_coding, true_crime, nature_science, history, finance_business, biographical, sports_doc |
-| **Web Content** | tech_tutorials, video_essays, gaming_stream_vods, devlogs, podcast_video, retention_editing_guides, short_films |
-
----
-## Connect to an MCP Client
-
-### ☁️ Cloud (No Setup Required)
-
-The server is live and you need to follow these steps:
-```
-https://bingetracker.fastmcp.app/mcp
+```sh
+npm ci
+npm run build
+npm start
 ```
 
-#### Claude Desktop
+Connect your MCP client to `http://127.0.0.1:8000/mcp` using Streamable HTTP. For clients that accept an `mcpServers` configuration:
 
-**Option A — Settings UI** *(Pro/Max/Team/Enterprise)*
-
-Go to **Settings → Connectors → Add custom connector** and enter:
-```
-https://bingetracker.fastmcp.app/mcp
-```
-
-**Option B — `mcp-remote` bridge** *(Free plan / all plans)*
-
-Add this to your `claude_desktop_config.json`:
 ```json
 {
   "mcpServers": {
     "BingeTracker": {
-      "command": "npx",
-      "args": ["mcp-remote", "https://bingetracker.fastmcp.app/mcp"]
-    }
-  }
-}
-```
-> Requires [Node.js](https://nodejs.org/) to be installed.
-
-#### Cursor
-
-Add to your MCP settings:
-```json
-{
-  "mcpServers": {
-    "BingeTracker": {
-      "url": "https://bingetracker.fastmcp.app/mcp"
+      "url": "http://127.0.0.1:8000/mcp"
     }
   }
 }
 ```
 
----
-## Self-Hosting (Run Locally)
+Try “Add Attack on Titan as anime”, “I finished episode 7 of Attack on Titan”, or “Which shows are on hold?”
 
-Prefer to run your own instance? Follow the steps below.
+## Watchlist tools
 
-### Prerequisites
-- Python 3.12+
-- [uv](https://docs.astral.sh/uv/) (recommended) or pip
+| Tool | What it does |
+| --- | --- |
+| `get_genres` | Finds genres for a media type such as `anime`, `tv_series`, or `movies`. |
+| `add_show` | Adds a title with its media type, optional genre, and optional status. |
+| `update_progress` | Sets the last watched season and episode. Pass a status to change it as well. |
+| `set_status` | Changes the status to Plan to Watch, Watching, On Hold, Completed, or Dropped. |
+| `rate_show` | Rates an entry from 0 to 10. Unrated entries have no score. |
+| `my_list` | Searches by partial title and filters by status, genre, or media type. Results include entry IDs. |
 
-### Installation
-```bash
-git clone https://github.com/Utkarsh-070/BingeTracker-MCP.git
-cd BingeTracker-MCP
-```
+The `binge://categories` resource lists all media types and genres. For updates, provide either the title or its entry ID. Use an ID when existing records have similar names.
 
-**Using uv:**
-```bash
-uv sync
-```
+## Database
 
-**Using pip:**
-```bash
-pip install fastmcp
-```
+The server opens or creates `binge.db` in the project directory. It reuses the database from the Python version, including existing IDs, scores, and progress. New entries start unrated. Existing zero ratings are kept as stored.
 
-### Run the Server
-```bash
-python main.py
-```
+Set `BINGETRACKER_DB_PATH` to use a SQLite file in another writable directory. If the Python server used a database in a temporary directory or on a hosting service, copy that file to a durable location and point the variable at it. Stop the old server before copying its database. Set `PORT` to change the local port.
 
-The server starts on `http://localhost:8000` using the Streamable HTTP transport. The SQLite database (`binge.db`) is created automatically on first run.
+This server binds to localhost and has one watchlist per database. The previous FastMCP Cloud URL refers to a separate deployment. Use the local URL above for this version.
 
-#### Connect Claude Desktop to Local Instance
-```json
-{
-  "mcpServers": {
-    "BingeTracker": {
-      "url": "http://localhost:8000/mcp"
-    }
-  }
-}
-```
+## Project layout
 
----
+| File | Role |
+| --- | --- |
+| `src/index.ts` | Loads settings and starts the server. |
+| `src/http.ts` | Serves the local MCP endpoint. |
+| `src/server.ts` | Registers tools and the category resource. |
+| `src/models.ts` | Defines watchlist types and title normalization. |
+| `src/watchlist.ts` | Opens SQLite and handles queries and updates. |
+| `categories.json` | Lists supported genres by media type. |
+| `tests/mcp.test.ts` | Exercises the HTTP endpoint with an MCP client and temporary databases. |
 
-Once connected, just talk naturally — *"Add Attack on Titan as anime, genre shonen"* or *"What's on my list?"*
+Run the type check, build, and integration suite with `npm test`.
 
----
-## Project Structure
-```
-BingeTracker-MCP/
-├── main.py              # MCP server with all tools and resources
-├── categories.json      # Genre taxonomy for all media types
-├── pyproject.toml       # Project metadata and dependencies
-├── uv.lock              # Dependency lock file
-└── README.md
-```
-
----
 ## License
+
 [MIT](LICENSE)
