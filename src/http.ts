@@ -4,7 +4,14 @@ import { createMcpServer } from "./server.js";
 
 export const host = "127.0.0.1";
 
-export function createHttpServer(makeMcp: () => ReturnType<typeof createMcpServer>) {
+export type HttpServerOptions = {
+  checkHealth?: () => Promise<boolean>;
+};
+
+export function createHttpServer(
+  makeMcp: () => ReturnType<typeof createMcpServer>,
+  options?: HttpServerOptions,
+) {
   return createServer(async (request, response) => {
     const requestHost = request.headers.host ?? "";
     const origin = request.headers.origin;
@@ -13,7 +20,24 @@ export function createHttpServer(makeMcp: () => ReturnType<typeof createMcpServe
       sendError(response, 403, "Request must originate from localhost.");
       return;
     }
-    if (request.url?.split("?")[0] !== "/mcp") {
+
+    const pathname = request.url?.split("?")[0];
+    if (pathname === "/health") {
+      if (request.method !== "GET") {
+        response.setHeader("Allow", "GET");
+        sendError(response, 405, "Method not allowed.");
+        return;
+      }
+      const healthy = options?.checkHealth ? await options.checkHealth() : true;
+      const status = healthy ? 200 : 503;
+      const body = healthy
+        ? { status: "ok", database: "connected" }
+        : { status: "error", database: "disconnected" };
+      response.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(body));
+      return;
+    }
+
+    if (pathname !== "/mcp") {
       sendError(response, 404, "Use the /mcp endpoint.");
       return;
     }

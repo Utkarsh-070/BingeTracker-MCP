@@ -1,123 +1,259 @@
-import { DatabaseSync, type SQLInputValue } from "node:sqlite";
-import { titleKey, type Show, type ShowFilters, type ShowSelector, type Status } from "./models.js";
-
-type ShowChanges = { season?: number; episode?: number; status?: Status; rating?: number };
+import { createPrismaClient, type DatabaseHandle } from "./db.js";
+import { Prisma, ShowStatus, type Show as PrismaShow } from "./generated/prisma/client.js";
+import {
+  titleKey,
+  type AddShowInput,
+  type Show,
+  type ShowFilters,
+  type ShowListResult,
+  type ShowSelector,
+  type Status,
+  type UpdateShowChanges,
+  type WatchlistStats,
+  type WatchlistStore,
+} from "./models.js";
 
 export class WatchlistError extends Error {}
 
-export class Watchlist {
-  private readonly db: DatabaseSync;
+const TO_DB_STATUS: Record<Status, ShowStatus> = {
+  "Plan to Watch": ShowStatus.PLAN_TO_WATCH,
+  "Watching": ShowStatus.WATCHING,
+  "On Hold": ShowStatus.ON_HOLD,
+  "Completed": ShowStatus.COMPLETED,
+  "Dropped": ShowStatus.DROPPED,
+};
 
-  constructor(path: string) {
-    this.db = new DatabaseSync(path, { timeout: 5000 });
+const FROM_DB_STATUS: Record<ShowStatus, Status> = {
+  [ShowStatus.PLAN_TO_WATCH]: "Plan to Watch",
+  [ShowStatus.WATCHING]: "Watching",
+  [ShowStatus.ON_HOLD]: "On Hold",
+  [ShowStatus.COMPLETED]: "Completed",
+  [ShowStatus.DROPPED]: "Dropped",
+};
+
+function toShow(row: PrismaShow): Show {
+  return {
+    id: row.id,
+    title: row.title,
+    type: row.type,
+    genre: row.genre,
+    status: FROM_DB_STATUS[row.status],
+    season: row.season,
+    episode: row.episode,
+    rating: row.rating,
+    notes: row.notes,
+    created_at: row.createdAt.toISOString(),
+    last_updated: row.lastUpdated.toISOString(),
+  };
+}
+
+function readGroupCount(count: true | { _all?: number } | undefined): number {
+  return typeof count === "object" && count !== null ? (count._all ?? 0) : 0;
+}
+
+function isUniqueViolation(error: unknown): boolean {
+  return error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002";
+}
+
+export class PrismaWatchlist implements WatchlistStore {
+  constructor(private readonly db: DatabaseHandle) {}
+
+  static connect(
+    databaseUrl: string,
+    options?: { schema?: string; max?: number },
+  ): PrismaWatchlist {
+    return new PrismaWatchlist(createPrismaClient(databaseUrl, options));
+  }
+
+  async add(input: AddShowInput): Promise<Show> {
     try {
-      this.db.function("binge_title_key", { deterministic: true }, (title) => titleKey(String(title)));
-      this.write(() => {
-        this.db.exec(`
-          CREATE TABLE IF NOT EXISTS shows (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            title TEXT NOT NULL UNIQUE,
-            type TEXT NOT NULL,
-            genre TEXT DEFAULT 'other',
-            status TEXT DEFAULT 'Plan to Watch',
-            season INTEGER DEFAULT 1,
-            episode INTEGER DEFAULT 0,
-            rating REAL,
-            last_updated TEXT
-          )
-        `);
-        const columns = this.db.prepare("PRAGMA table_info(shows)").all();
-        if (!columns.some((column) => column.name === "genre")) {
-          this.db.exec("ALTER TABLE shows ADD COLUMN genre TEXT DEFAULT 'other'");
-        }
+      const created = await this.db.prisma.show.create({
+        data: {
+          title: input.title,
+          titleKey: titleKey(input.title),
+          type: input.mediaType,
+          genre: input.genre,
+          status: TO_DB_STATUS[input.status],
+          notes: input.notes ?? null,
+        },
       });
+      return toShow(created);
     } catch (error) {
-      this.db.close();
+      if (isUniqueViolation(error)) {
+        throw new WatchlistError(`'${input.title}' is already on your watchlist.`);
+      }
       throw error;
     }
   }
 
-  close(): void {
-    this.db.close();
+  async get(selector: ShowSelector): Promise<Show> {
+    const row = await this.findEntry(selector);
+    return toShow(row);
   }
 
-  add(title: string, mediaType: string, genre: string, status: Status): number {
-    return this.write(() => {
-      const existing = this.db.prepare(
-        "SELECT id FROM shows WHERE binge_title_key(title) = ? LIMIT 1",
-      ).get(titleKey(title));
-      if (existing) throw new WatchlistError(`'${title}' is already on your watchlist.`);
+  async update(selector: ShowSelector, changes: UpdateShowChanges): Promise<Show> {
+    const existing = await this.findEntry(selector);
+    const data: Prisma.ShowUpdateInput = {
+      lastUpdated: new Date(),
+    };
+    if (changes.title !== undefined) {
+      data.title = changes.title;
+      data.titleKey = titleKey(changes.title);
+    }
+    if (changes.mediaType !== undefined) data.type = changes.mediaType;
+    if (changes.genre !== undefined) data.genre = changes.genre;
+    if (changes.status !== undefined) data.status = TO_DB_STATUS[changes.status];
+    if (changes.season !== undefined) data.season = changes.season;
+    if (changes.episode !== undefined) data.episode = changes.episode;
+    if (changes.rating !== undefined) data.rating = changes.rating;
+    if (changes.notes !== undefined) data.notes = changes.notes;
 
-      const result = this.db.prepare(`
-        INSERT INTO shows (title, type, genre, status, rating, last_updated)
-        VALUES (?, ?, ?, ?, NULL, strftime('%Y-%m-%dT%H:%M:%f', 'now', 'localtime'))
-      `).run(title, mediaType, genre, status);
-      return Number(result.lastInsertRowid);
+    try {
+      const updated = await this.db.prisma.show.update({
+        where: { id: existing.id },
+        data,
+      });
+      return toShow(updated);
+    } catch (error) {
+      if (isUniqueViolation(error) && changes.title !== undefined) {
+        throw new WatchlistError(`'${changes.title}' is already on your watchlist.`);
+      }
+      throw error;
+    }
+  }
+
+  async delete(selector: ShowSelector): Promise<Show> {
+    const existing = await this.findEntry(selector);
+    const deleted = await this.db.prisma.show.delete({
+      where: { id: existing.id },
     });
+    return toShow(deleted);
   }
 
-  update(selector: ShowSelector, changes: ShowChanges): Show {
-    return this.write(() => {
-      const id = this.findId(selector);
-      const show = this.db.prepare(`
-        UPDATE shows
-        SET season = COALESCE(?, season), episode = COALESCE(?, episode),
-            status = COALESCE(?, status), rating = COALESCE(?, rating),
-            last_updated = strftime('%Y-%m-%dT%H:%M:%f', 'now', 'localtime')
-        WHERE id = ?
-        RETURNING id, title, type, genre, status, season, episode, rating, last_updated
-      `).get(changes.season ?? null, changes.episode ?? null, changes.status ?? null, changes.rating ?? null, id);
-      if (!show) throw new WatchlistError(`Watchlist entry ${id} was not found.`);
-      return show as Show;
-    });
-  }
+  async list(filters: ShowFilters = {}): Promise<ShowListResult> {
+    const limit = Math.min(Math.max(filters.limit ?? 50, 1), 200);
+    const offset = Math.max(filters.offset ?? 0, 0);
+    const sortBy = filters.sort_by ?? "last_updated";
+    const sortOrder = filters.sort_order ?? (sortBy === "title" ? "asc" : "desc");
 
-  list({ status, genre, media_type: mediaType, query }: ShowFilters): Show[] {
-    const conditions: string[] = [];
-    const params: SQLInputValue[] = [];
-    for (const [column, value] of [["status", status], ["genre", genre], ["type", mediaType]]) {
-      if (value !== undefined) {
-        conditions.push(`${column} = ?`);
-        params.push(value);
+    const where: Prisma.ShowWhereInput = {};
+    if (filters.status !== undefined) where.status = TO_DB_STATUS[filters.status];
+    if (filters.genre !== undefined) where.genre = filters.genre;
+    if (filters.media_type !== undefined) where.type = filters.media_type;
+    if (filters.query !== undefined) {
+      const key = titleKey(filters.query);
+      if (key !== "") {
+        where.titleKey = { contains: key };
       }
     }
-    if (query !== undefined) {
-      conditions.push("instr(binge_title_key(title), ?) > 0");
-      params.push(titleKey(query));
+
+    let orderBy: Prisma.ShowOrderByWithRelationInput[];
+    switch (sortBy) {
+      case "rating":
+        orderBy = [{ rating: { sort: sortOrder, nulls: "last" } }, { lastUpdated: "desc" }, { id: "desc" }];
+        break;
+      case "title":
+        orderBy = [{ titleKey: sortOrder }, { id: sortOrder }];
+        break;
+      case "created_at":
+        orderBy = [{ createdAt: sortOrder }, { id: sortOrder }];
+        break;
+      case "last_updated":
+      default:
+        orderBy = [{ lastUpdated: sortOrder }, { id: sortOrder }];
+        break;
     }
 
-    const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
-    return this.db.prepare(`
-      SELECT id, title, type, genre, status, season, episode, rating, last_updated
-      FROM shows ${where}
-      ORDER BY last_updated DESC, id DESC
-    `).all(...params) as Show[];
+    const [rows, total] = await this.db.prisma.$transaction([
+      this.db.prisma.show.findMany({ where, orderBy, take: limit, skip: offset }),
+      this.db.prisma.show.count({ where }),
+    ]);
+
+    return {
+      items: rows.map(toShow),
+      total,
+      limit,
+      offset,
+      has_more: offset + rows.length < total,
+    };
   }
 
-  private findId({ title, entry_id: entryId }: ShowSelector): number {
-    if (entryId !== undefined && title === undefined) return entryId;
+  async stats(): Promise<WatchlistStats> {
+    const [agg, ratedCount, statusGroups, typeGroups, genreGroups] = await this.db.prisma.$transaction([
+      this.db.prisma.show.aggregate({
+        _count: { _all: true },
+        _avg: { rating: true },
+        _sum: { episode: true },
+      }),
+      this.db.prisma.show.count({ where: { rating: { not: null } } }),
+      this.db.prisma.show.groupBy({
+        by: ["status"],
+        _count: { _all: true },
+        orderBy: { status: "asc" },
+      }),
+      this.db.prisma.show.groupBy({
+        by: ["type"],
+        _count: { _all: true },
+        orderBy: { type: "asc" },
+      }),
+      this.db.prisma.show.groupBy({
+        by: ["genre"],
+        _count: { _all: true },
+        orderBy: [{ _count: { genre: "desc" } }, { genre: "asc" }],
+        take: 10,
+      }),
+    ]);
+
+    const byStatus: Record<string, number> = {};
+    for (const group of statusGroups) {
+      byStatus[FROM_DB_STATUS[group.status]] = readGroupCount(group._count);
+    }
+
+    const byMediaType: Record<string, number> = {};
+    for (const group of typeGroups) {
+      byMediaType[group.type] = readGroupCount(group._count);
+    }
+
+    const topGenres = genreGroups.map((group) => ({
+      genre: group.genre,
+      count: readGroupCount(group._count),
+    }));
+
+    return {
+      total_shows: agg._count._all,
+      rated_shows: ratedCount,
+      average_rating: agg._avg.rating === null ? null : Math.round(agg._avg.rating * 100) / 100,
+      total_episodes_watched: agg._sum.episode ?? 0,
+      by_status: byStatus,
+      by_media_type: byMediaType,
+      top_genres: topGenres,
+    };
+  }
+
+  async ping(): Promise<boolean> {
+    try {
+      await this.db.prisma.$queryRaw`SELECT 1`;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async close(): Promise<void> {
+    await this.db.close();
+  }
+
+  private async findEntry({ title, entry_id: entryId }: ShowSelector): Promise<PrismaShow> {
+    if (entryId !== undefined && title === undefined) {
+      const found = await this.db.prisma.show.findUnique({ where: { id: entryId } });
+      if (!found) throw new WatchlistError(`Watchlist entry ${entryId} was not found.`);
+      return found;
+    }
     if (entryId !== undefined || title === undefined) {
       throw new WatchlistError("Provide either a title or an entry ID.");
     }
-    const matches = this.db.prepare(
-      "SELECT id FROM shows WHERE binge_title_key(title) = ? LIMIT 2",
-    ).all(titleKey(title));
-    if (!matches.length) throw new WatchlistError(`'${title}' is not on your watchlist.`);
-    if (matches.length > 1) {
-      throw new WatchlistError(`Multiple entries match '${title}'. Search your list and use an entry ID.`);
-    }
-    return Number(matches[0].id);
-  }
-
-  private write<T>(operation: () => T): T {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const result = operation();
-      this.db.exec("COMMIT");
-      return result;
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    const found = await this.db.prisma.show.findUnique({ where: { titleKey: titleKey(title) } });
+    if (!found) throw new WatchlistError(`'${title}' is not on your watchlist.`);
+    return found;
   }
 }

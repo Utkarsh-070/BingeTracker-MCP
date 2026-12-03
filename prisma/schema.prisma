@@ -1,0 +1,38 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum ShowStatus {
+  PLAN_TO_WATCH @map("Plan to Watch")
+  WATCHING      @map("Watching")
+  ON_HOLD       @map("On Hold")
+  COMPLETED     @map("Completed")
+  DROPPED       @map("Dropped")
+}
+
+model Show {
+  id          Int        @id @default(autoincrement())
+  title       String
+  titleKey    String     @unique @map("title_key")
+  type        String
+  genre       String     @default("other")
+  status      ShowStatus @default(PLAN_TO_WATCH)
+  season      Int        @default(1)
+  episode     Int        @default(0)
+  rating      Float?
+  notes       String?
+  createdAt   DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  lastUpdated DateTime   @default(now()) @updatedAt @map("last_updated") @db.Timestamptz(3)
+
+  @@index([status])
+  @@index([type])
+  @@index([genre])
+  @@index([lastUpdated(sort: Desc), id(sort: Desc)])
+  @@index([rating(sort: Desc)])
+  @@map("shows")
+}

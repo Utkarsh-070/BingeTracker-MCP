@@ -1,6 +1,6 @@
 {
   "name": "bingetracker-mcp",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "description": "An MCP server for a personal watchlist",
   "license": "MIT",
   "private": true,
@@ -9,16 +9,27 @@
     "node": ">=22.16.0"
   },
   "scripts": {
-    "build": "tsc",
+    "prisma:generate": "prisma generate",
+    "prisma:migrate": "prisma migrate dev",
+    "prisma:deploy": "prisma migrate deploy",
+    "prisma:studio": "prisma studio",
+    "build": "prisma generate && tsc",
     "start": "node dist/src/index.js",
-    "test": "npm run build && node --test dist/tests/*.test.js"
+    "test": "npm run build && node --test dist/tests/*.test.js",
+    "test:unit": "npm run build && node --test dist/tests/unit.test.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.29.0",
+    "@prisma/adapter-pg": "^7.10.1",
+    "@prisma/client": "^7.10.1",
+    "dotenv": "^18.0.10",
+    "pg": "^8.23.1",
     "zod": "4.3.6"
   },
   "devDependencies": {
     "@types/node": "22.20.1",
+    "@types/pg": "^8.23.1",
+    "prisma": "^7.10.1",
     "typescript": "5.9.3"
   }
 }

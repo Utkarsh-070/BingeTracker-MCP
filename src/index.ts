@@ -1,26 +1,32 @@
+import "dotenv/config";
 import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import { z } from "zod";
+import { loadConfig } from "./config.js";
 import { createHttpServer, host } from "./http.js";
 import { createMcpServer } from "./server.js";
-import { Watchlist } from "./watchlist.js";
+import { PrismaWatchlist } from "./watchlist.js";
 
-const port = Number(process.env.PORT ?? 8000);
-if (!Number.isInteger(port) || port < 1 || port > 65535) {
-  throw new Error("PORT must be an integer from 1 to 65535.");
-}
-
+const config = loadConfig();
 const categories = JSON.parse(readFileSync(new URL("../../categories.json", import.meta.url), "utf8"));
 const taxonomy = z.record(z.string(), z.array(z.string())).parse(categories);
-const path = process.env.BINGETRACKER_DB_PATH?.trim() ||
-  fileURLToPath(new URL("../../binge.db", import.meta.url));
 
-const watchlist = new Watchlist(path);
-const http = createHttpServer(() => createMcpServer(watchlist, taxonomy));
-http.listen(port, host, () => console.log(`BingeTracker listening at http://${host}:${port}/mcp`));
+const watchlist = PrismaWatchlist.connect(config.databaseUrl);
+const http = createHttpServer(() => createMcpServer(watchlist, taxonomy), {
+  checkHealth: () => watchlist.ping(),
+});
+
+http.listen(config.port, host, () => {
+  console.log(`BingeTracker listening at http://${host}:${config.port}/mcp`);
+});
+
+let shuttingDown = false;
 
 function shutdown(): void {
-  http.close(() => watchlist.close());
+  if (shuttingDown) return;
+  shuttingDown = true;
+  http.close(() => {
+    void watchlist.close().finally(() => process.exit(0));
+  });
 }
 
 process.once("SIGINT", shutdown);

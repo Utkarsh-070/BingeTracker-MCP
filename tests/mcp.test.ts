@@ -1,39 +1,86 @@
+import "dotenv/config";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
 import { test, type TestContext } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import pg from "pg";
 import { createHttpServer, host } from "../src/http.js";
-import { showSchema } from "../src/models.js";
+import { showSchema, watchlistStatsSchema } from "../src/models.js";
 import { createMcpServer } from "../src/server.js";
-import { Watchlist } from "../src/watchlist.js";
+import { PrismaWatchlist } from "../src/watchlist.js";
 
-const taxonomy = { anime: ["shonen", "other"], movies: ["sci_fi", "other"] };
+const taxonomy = { anime: ["shonen", "seinen", "other"], movies: ["sci_fi", "other"] };
+const migrationSql = readFileSync(
+  new URL("../../prisma/migrations/20261203000000_init/migration.sql", import.meta.url),
+  "utf8",
+);
+const dbUrl = process.env.TEST_DATABASE_URL?.trim() || process.env.DATABASE_URL?.trim();
 
-async function connect(t: TestContext, seed?: (path: string) => void) {
-  const directory = mkdtempSync(join(tmpdir(), "bingetracker-test-"));
-  const path = join(directory, "binge.db");
-  seed?.(path);
-  const watchlist = new Watchlist(path);
-  const http = createHttpServer(() => createMcpServer(watchlist, taxonomy));
-  const client = new Client({ name: "bingetracker-tests", version: "1.0.0" });
+let probePromise: Promise<boolean> | undefined;
+
+async function isPostgresAvailable(): Promise<boolean> {
+  if (!dbUrl) {
+    if (process.env.REQUIRE_DB_TESTS === "1") {
+      throw new Error("REQUIRE_DB_TESTS=1 is set, but neither TEST_DATABASE_URL nor DATABASE_URL is configured.");
+    }
+    return false;
+  }
+  probePromise ??= (async () => {
+    const pool = new pg.Pool({ connectionString: dbUrl, connectionTimeoutMillis: 2000 });
+    try {
+      await pool.query("SELECT 1");
+      return true;
+    } catch (error) {
+      if (process.env.REQUIRE_DB_TESTS === "1") throw error;
+      return false;
+    } finally {
+      await pool.end();
+    }
+  })();
+  return probePromise;
+}
+
+async function connect(t: TestContext) {
+  if (!(await isPostgresAvailable()) || !dbUrl) {
+    t.skip("PostgreSQL unavailable — configure DATABASE_URL or TEST_DATABASE_URL to run integration tests.");
+    return null;
+  }
+
+  const schema = `test_${randomUUID().replace(/-/g, "")}`;
+  const adminPool = new pg.Pool({ connectionString: dbUrl });
+  const clientConn = await adminPool.connect();
+  try {
+    await clientConn.query(`CREATE SCHEMA "${schema}"`);
+    await clientConn.query(`SET search_path TO "${schema}"`);
+    await clientConn.query(migrationSql);
+  } finally {
+    clientConn.release();
+  }
+
+  const watchlist = PrismaWatchlist.connect(dbUrl, { schema });
+  const http = createHttpServer(() => createMcpServer(watchlist, taxonomy), {
+    checkHealth: () => watchlist.ping(),
+  });
+  const client = new Client({ name: "bingetracker-pg-tests", version: "1.0.0" });
+
   t.after(async () => {
     await client.close();
     await new Promise<void>((resolve) => http.close(() => resolve()));
-    watchlist.close();
-    rmSync(directory, { recursive: true });
+    await watchlist.close();
+    await adminPool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+    await adminPool.end();
   });
+
   http.listen(0, host);
   await once(http, "listening");
   const address = http.address();
   assert(address && typeof address === "object");
   const url = new URL(`http://${host}:${address.port}/mcp`);
   await client.connect(new StreamableHTTPClientTransport(url));
-  return { client, url, path };
+  return { client, url, watchlist };
 }
 
 async function success(client: Client, name: string, args: Record<string, unknown> = {}) {
@@ -48,118 +95,145 @@ async function rejectTool(client: Client, name: string, args: Record<string, unk
   assert.equal(result.isError, true, JSON.stringify(result));
 }
 
-test("discovers existing tools, the new status tool, and the category resource", async (t) => {
-  const { client } = await connect(t);
-  const { tools } = await client.listTools();
+test("discovers tools, resources, templates, and prompts over Streamable HTTP", async (t) => {
+  const ctx = await connect(t);
+  if (!ctx) return;
+
+  const { tools } = await ctx.client.listTools();
   assert.deepEqual(tools.map(({ name }) => name).sort(), [
-    "add_show", "get_genres", "my_list", "rate_show", "set_status", "update_progress",
+    "add_show",
+    "delete_show",
+    "get_genres",
+    "get_show",
+    "my_list",
+    "rate_show",
+    "set_status",
+    "update_progress",
+    "update_show",
+    "watchlist_stats",
   ]);
   assert.equal(tools.find(({ name }) => name === "my_list")?.annotations?.readOnlyHint, true);
-  const data = await client.readResource({ uri: "binge://categories" });
+
+  const data = await ctx.client.readResource({ uri: "binge://categories" });
   const categories = data.contents[0];
   assert("text" in categories);
   assert.deepEqual(JSON.parse(categories.text), taxonomy);
-  assert.deepEqual(await success(client, "get_genres", { media_type: "Anime" }), {
-    media_type: "anime", genres: ["shonen", "other"],
+  assert.deepEqual(await success(ctx.client, "get_genres", { media_type: "Anime" }), {
+    media_type: "anime",
+    genres: ["shonen", "seinen", "other"],
   });
 });
 
-test("preserves title formatting and searches by literal text alongside filters", async (t) => {
-  const { client } = await connect(t);
-  const result = await success(client, "add_show", { title: "  IMDb's 100%_pick  ", show_type: "movies" });
-  await success(client, "add_show", { title: "Other title", show_type: "anime" });
-  const found = await success(client, "my_list", { query: "100%_", media_type: "MOVIES" });
+test("preserves title formatting, literal substring search, and pagination in Postgres", async (t) => {
+  const ctx = await connect(t);
+  if (!ctx) return;
+
+  const result = await success(ctx.client, "add_show", {
+    title: "  IMDb's 100%_pick  ",
+    show_type: "movies",
+  });
+  await success(ctx.client, "add_show", { title: "Other title", show_type: "anime" });
+
+  const found = await success(ctx.client, "my_list", { query: "100%_", media_type: "MOVIES" });
   const [show] = showSchema.array().parse(found.items);
   assert.equal(show.id, result.id);
   assert.equal(show.title, "IMDb's 100%_pick");
   assert.equal(show.rating, null);
-  assert.deepEqual(await success(client, "my_list", { query: "missing" }), { items: [] });
-  const raw = await client.callTool({ name: "my_list", arguments: { query: "missing" } });
-  assert.deepEqual(raw.content, [{ type: "text", text: "[]" }]);
+  assert.equal(found.total, 1);
+  assert.equal(found.has_more, false);
+
+  const missing = await success(ctx.client, "my_list", { query: "missing" });
+  assert.deepEqual(missing.items, []);
+  assert.equal(missing.total, 0);
 });
 
-test("prevents duplicate normalized titles even when two adds arrive together", async (t) => {
-  const { client } = await connect(t);
-  const results = await Promise.all(["One Piece", "  one   piece "].map((title) =>
-    client.callTool({ name: "add_show", arguments: { title, show_type: "anime" } }),
-  ));
+test("prevents duplicate normalized titles under concurrent Postgres inserts", async (t) => {
+  const ctx = await connect(t);
+  if (!ctx) return;
+
+  const results = await Promise.all(
+    ["One Piece", "  one   piece "].map((title) =>
+      ctx.client.callTool({ name: "add_show", arguments: { title, show_type: "anime" } }),
+    ),
+  );
   assert.equal(results.filter((result) => result.isError).length, 1);
-  assert.equal(showSchema.array().parse((await success(client, "my_list")).items).length, 1);
+  assert.equal(showSchema.array().parse((await success(ctx.client, "my_list")).items).length, 1);
 });
 
 test("rejects invalid changes while keeping the saved row intact", async (t) => {
-  const { client } = await connect(t);
-  await success(client, "add_show", { title: "Dune", show_type: "movies", genre: "sci_fi" });
-  const before = await success(client, "my_list");
-  await rejectTool(client, "add_show", { title: "   ", show_type: "movies" });
-  await rejectTool(client, "add_show", { title: "Another title", show_type: "movies", genre: "shonen" });
-  await rejectTool(client, "update_progress", { title: "Dune", season: -2, episode: 1 });
-  await rejectTool(client, "update_progress", { title: "Dune", season: 1, episode: 2, status: "banana" });
-  await rejectTool(client, "rate_show", { title: "Dune", rating: 11 });
-  await rejectTool(client, "set_status", { entry_id: 999, status: "On Hold" });
-  assert.deepEqual(await success(client, "my_list"), before);
+  const ctx = await connect(t);
+  if (!ctx) return;
+
+  await success(ctx.client, "add_show", { title: "Dune", show_type: "movies", genre: "sci_fi" });
+  const before = await success(ctx.client, "my_list");
+  await rejectTool(ctx.client, "add_show", { title: "   ", show_type: "movies" });
+  await rejectTool(ctx.client, "add_show", { title: "Another title", show_type: "movies", genre: "shonen" });
+  await rejectTool(ctx.client, "update_progress", { title: "Dune", season: -2, episode: 1 });
+  await rejectTool(ctx.client, "update_progress", { title: "Dune", season: 1, episode: 2, status: "banana" });
+  await rejectTool(ctx.client, "rate_show", { title: "Dune", rating: 11 });
+  await rejectTool(ctx.client, "set_status", { entry_id: 999, status: "On Hold" });
+  assert.deepEqual(await success(ctx.client, "my_list"), before);
 });
 
-test("changes progress, rating, and status independently", async (t) => {
-  const { client } = await connect(t);
-  const { id } = await success(client, "add_show", {
-    title: "Shōgun", show_type: "anime", status: "Completed",
+test("handles full CRUD, stats, resources, and prompts against Postgres", async (t) => {
+  const ctx = await connect(t);
+  if (!ctx) return;
+
+  const { id } = await success(ctx.client, "add_show", {
+    title: "Shōgun",
+    show_type: "anime",
+    status: "Completed",
+    notes: "Great miniseries",
   });
-  const progress = await success(client, "update_progress", {
-    title: " SHŌGUN ", season: 0, episode: 3,
+  const progress = await success(ctx.client, "update_progress", {
+    title: " SHŌGUN ",
+    season: 0,
+    episode: 3,
   });
   assert.equal(progress.status, "Completed");
-  const paused = await success(client, "set_status", { entry_id: id, status: "On Hold" });
+
+  const paused = await success(ctx.client, "set_status", { entry_id: id, status: "On Hold" });
   assert.deepEqual([paused.season, paused.episode, paused.status], [0, 3, "On Hold"]);
-  const rated = await success(client, "rate_show", { entry_id: id, rating: 0 });
+
+  const rated = await success(ctx.client, "rate_show", { entry_id: id, rating: 0 });
   assert.deepEqual([rated.rating, rated.status, rated.episode], [0, "On Hold", 3]);
+
+  const edited = showSchema.parse(await success(ctx.client, "update_show", {
+    entry_id: id,
+    genre: "seinen",
+    notes: null,
+  }));
+  assert.equal(edited.genre, "seinen");
+  assert.equal(edited.notes, null);
+
+  const stats = watchlistStatsSchema.parse(await success(ctx.client, "watchlist_stats"));
+  assert.equal(stats.total_shows, 1);
+  assert.equal(stats.rated_shows, 1);
+  assert.equal(stats.average_rating, 0);
+  assert.equal(stats.total_episodes_watched, 3);
+
+  const showResource = await ctx.client.readResource({ uri: `binge://shows/${id}` });
+  assert("text" in showResource.contents[0]);
+  assert.equal(showSchema.parse(JSON.parse(showResource.contents[0].text)).id, id);
+
+  const prompt = await ctx.client.getPrompt({ name: "watchlist_review", arguments: {} });
+  assert.equal(prompt.messages.length, 1);
+
+  const deleted = await success(ctx.client, "delete_show", { entry_id: id });
+  assert.equal(deleted.status, "Deleted");
+  await rejectTool(ctx.client, "get_show", { entry_id: id });
 });
 
-function seedLegacy(path: string, includeGenre: boolean): void {
-  const db = new DatabaseSync(path);
-  try {
-    db.exec(`
-      CREATE TABLE shows (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL UNIQUE, type TEXT NOT NULL,
-        status TEXT DEFAULT 'Plan to Watch', season INTEGER DEFAULT 1, episode INTEGER DEFAULT 0,
-        rating REAL DEFAULT 0.0, last_updated TEXT ${includeGenre ? ", genre TEXT DEFAULT 'other'" : ""}
-      );
-      INSERT INTO shows (id, title, type, status, season, episode, rating, last_updated)
-        VALUES (12, 'One Piece', 'anime', 'Completed', 1, 10, 9, '2026-05-22T12:00:00.031122');
-      INSERT INTO shows (id, title, type)
-        VALUES (18, '  One Piece  ', 'anime');
-    `);
-  } finally {
-    db.close();
-  }
-}
+test("restricts HTTP to local MCP endpoint and exposes GET /health", async (t) => {
+  const ctx = await connect(t);
+  if (!ctx) return;
 
-for (const includeGenre of [true, false]) {
-  test(`opens a legacy database ${includeGenre ? "with" : "without"} genre and keeps existing records`, async (t) => {
-    const { client, path } = await connect(t, (database) => seedLegacy(database, includeGenre));
-    const { items } = await success(client, "my_list", { query: "one piece" });
-    const rows = showSchema.array().parse(items);
-    assert.deepEqual(rows.map((row) => row.id), [12, 18]);
-    assert.deepEqual(
-      [rows[0].genre, rows[0].status, rows[0].episode, rows[0].rating],
-      ["other", "Completed", 10, 9],
-    );
-    await rejectTool(client, "update_progress", { title: "One Piece", season: 1, episode: 11 });
-    await success(client, "update_progress", { entry_id: 12, season: 1, episode: 11 });
-    const legacy = new Watchlist(path);
-    try {
-      const updated = legacy.list({ query: "One Piece" }).find((show) => show.id === 12);
-      assert.deepEqual([updated?.episode, updated?.status, updated?.rating], [11, "Completed", 9]);
-      assert.equal(legacy.list({}).find((show) => show.id === 18)?.rating, 0);
-    } finally {
-      legacy.close();
-    }
-  });
-}
+  assert.equal((await fetch(ctx.url, { headers: { Origin: "https://example.com" } })).status, 403);
+  assert.equal((await fetch(new URL("/elsewhere", ctx.url))).status, 404);
+  assert.equal((await fetch(ctx.url)).status, 405);
 
-test("restricts HTTP to the local MCP endpoint", async (t) => {
-  const { url } = await connect(t);
-  assert.equal((await fetch(url, { headers: { Origin: "https://example.com" } })).status, 403);
-  assert.equal((await fetch(new URL("/elsewhere", url))).status, 404);
-  assert.equal((await fetch(url)).status, 405);
+  const healthRes = await fetch(new URL("/health", ctx.url));
+  assert.equal(healthRes.status, 200);
+  assert.deepEqual(await healthRes.json(), { status: "ok", database: "connected" });
+  assert.equal((await fetch(new URL("/health", ctx.url), { method: "POST" })).status, 405);
 });
