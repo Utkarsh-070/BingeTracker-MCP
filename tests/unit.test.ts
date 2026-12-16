@@ -2,214 +2,42 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { Authenticator, parseApiTokens, type AuthMode } from "../src/auth.js";
 import { loadConfig } from "../src/config.js";
 import { extractSchemaFromUrl } from "../src/db.js";
 import {
   cleanTitle,
+  MAX_EPISODE,
+  MAX_SEASON,
   showSchema,
   titleKey,
+  VALID_STATUSES,
+  validateAddShowInput,
+  validateStatus,
+  validateUpdateShowChanges,
+  WatchlistError,
   watchlistStatsSchema,
-  type AddShowInput,
-  type Show,
-  type ShowFilters,
-  type ShowListResult,
-  type ShowSelector,
-  type UpdateShowChanges,
-  type WatchlistStats,
-  type WatchlistStore,
 } from "../src/models.js";
 import { createMcpServer } from "../src/server.js";
-import { WatchlistError } from "../src/watchlist.js";
+import { MemoryMultiUserWatchlist, testTaxonomy as taxonomy } from "./helpers.js";
 
-const taxonomy = {
-  anime: ["shonen", "seinen", "other"],
-  movies: ["sci_fi", "other"],
-};
-
-class MemoryWatchlist implements WatchlistStore {
-  private nextId = 1;
-  private tick = 0;
-  private readonly rows = new Map<number, Show>();
-
-  private now(): string {
-    this.tick += 1;
-    return new Date(Date.UTC(2026, 0, 1, 0, 0, this.tick)).toISOString();
-  }
-
-  async add(input: AddShowInput): Promise<Show> {
-    const key = titleKey(input.title);
-    for (const existing of this.rows.values()) {
-      if (titleKey(existing.title) === key) {
-        throw new WatchlistError(`'${input.title}' is already on your watchlist.`);
-      }
-    }
-    const timestamp = this.now();
-    const show: Show = {
-      id: this.nextId++,
-      title: input.title,
-      type: input.mediaType,
-      genre: input.genre,
-      status: input.status,
-      season: 1,
-      episode: 0,
-      rating: null,
-      notes: input.notes ?? null,
-      created_at: timestamp,
-      last_updated: timestamp,
-    };
-    this.rows.set(show.id, show);
-    return { ...show };
-  }
-
-  async get(selector: ShowSelector): Promise<Show> {
-    return { ...this.find(selector) };
-  }
-
-  async update(selector: ShowSelector, changes: UpdateShowChanges): Promise<Show> {
-    const existing = this.find(selector);
-    if (changes.title !== undefined) {
-      const nextKey = titleKey(changes.title);
-      for (const other of this.rows.values()) {
-        if (other.id !== existing.id && titleKey(other.title) === nextKey) {
-          throw new WatchlistError(`'${changes.title}' is already on your watchlist.`);
-        }
-      }
-    }
-    const updated: Show = {
-      ...existing,
-      title: changes.title ?? existing.title,
-      type: changes.mediaType ?? existing.type,
-      genre: changes.genre ?? existing.genre,
-      status: changes.status ?? existing.status,
-      season: changes.season ?? existing.season,
-      episode: changes.episode ?? existing.episode,
-      rating: changes.rating === undefined ? existing.rating : changes.rating,
-      notes: changes.notes === undefined ? existing.notes : changes.notes,
-      last_updated: this.now(),
-    };
-    this.rows.set(existing.id, updated);
-    return { ...updated };
-  }
-
-  async delete(selector: ShowSelector): Promise<Show> {
-    const existing = this.find(selector);
-    this.rows.delete(existing.id);
-    return { ...existing };
-  }
-
-  async list(filters: ShowFilters = {}): Promise<ShowListResult> {
-    const limit = Math.min(Math.max(filters.limit ?? 50, 1), 200);
-    const offset = Math.max(filters.offset ?? 0, 0);
-    const sortBy = filters.sort_by ?? "last_updated";
-    const sortOrder = filters.sort_order ?? (sortBy === "title" ? "asc" : "desc");
-    const queryKey = filters.query !== undefined ? titleKey(filters.query) : "";
-
-    const filtered = [...this.rows.values()].filter((show) => {
-      if (filters.status !== undefined && show.status !== filters.status) return false;
-      if (filters.genre !== undefined && show.genre !== filters.genre) return false;
-      if (filters.media_type !== undefined && show.type !== filters.media_type) return false;
-      if (queryKey !== "" && !titleKey(show.title).includes(queryKey)) return false;
-      return true;
-    });
-
-    const dir = sortOrder === "asc" ? 1 : -1;
-    filtered.sort((a, b) => {
-      if (sortBy === "rating") {
-        if (a.rating === null && b.rating === null) return b.last_updated.localeCompare(a.last_updated) || b.id - a.id;
-        if (a.rating === null) return 1;
-        if (b.rating === null) return -1;
-        if (a.rating !== b.rating) return (a.rating - b.rating) * dir;
-        return b.last_updated.localeCompare(a.last_updated) || b.id - a.id;
-      }
-      if (sortBy === "title") {
-        const cmp = titleKey(a.title).localeCompare(titleKey(b.title));
-        return (cmp !== 0 ? cmp : a.id - b.id) * dir;
-      }
-      if (sortBy === "created_at") {
-        const cmp = a.created_at.localeCompare(b.created_at);
-        return (cmp !== 0 ? cmp : a.id - b.id) * dir;
-      }
-      const cmp = a.last_updated.localeCompare(b.last_updated);
-      return (cmp !== 0 ? cmp : a.id - b.id) * dir;
-    });
-
-    const items = filtered.slice(offset, offset + limit).map((row) => ({ ...row }));
-    return {
-      items,
-      total: filtered.length,
-      limit,
-      offset,
-      has_more: offset + items.length < filtered.length,
-    };
-  }
-
-  async stats(): Promise<WatchlistStats> {
-    const all = [...this.rows.values()];
-    const rated = all.filter((show) => show.rating !== null);
-    const ratingSum = rated.reduce((sum, show) => sum + (show.rating ?? 0), 0);
-    const byStatus: Record<string, number> = {};
-    const byMediaType: Record<string, number> = {};
-    const genreCounts = new Map<string, number>();
-
-    for (const show of all) {
-      byStatus[show.status] = (byStatus[show.status] ?? 0) + 1;
-      byMediaType[show.type] = (byMediaType[show.type] ?? 0) + 1;
-      genreCounts.set(show.genre, (genreCounts.get(show.genre) ?? 0) + 1);
-    }
-
-    const topGenres = [...genreCounts.entries()]
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-      .slice(0, 10)
-      .map(([genre, count]) => ({ genre, count }));
-
-    return {
-      total_shows: all.length,
-      rated_shows: rated.length,
-      average_rating: rated.length ? Math.round((ratingSum / rated.length) * 100) / 100 : null,
-      total_episodes_watched: all.reduce((sum, show) => sum + show.episode, 0),
-      by_status: byStatus,
-      by_media_type: byMediaType,
-      top_genres: topGenres,
-    };
-  }
-
-  async ping(): Promise<boolean> {
-    return true;
-  }
-
-  async close(): Promise<void> {}
-
-  private find({ title, entry_id: entryId }: ShowSelector): Show {
-    if (entryId !== undefined && title === undefined) {
-      const found = this.rows.get(entryId);
-      if (!found) throw new WatchlistError(`Watchlist entry ${entryId} was not found.`);
-      return found;
-    }
-    if (entryId !== undefined || title === undefined) {
-      throw new WatchlistError("Provide either a title or an entry ID.");
-    }
-    const key = titleKey(title);
-    for (const row of this.rows.values()) {
-      if (titleKey(row.title) === key) return row;
-    }
-    throw new WatchlistError(`'${title}' is not on your watchlist.`);
-  }
-}
-
-async function connectInMemory(t: TestContext) {
-  const store = new MemoryWatchlist();
-  const server = createMcpServer(store, taxonomy);
+async function connectInMemory(
+  t: TestContext,
+  options?: { store?: MemoryMultiUserWatchlist; ownerId?: string; authMode?: AuthMode },
+) {
+  const backing = options?.store ?? new MemoryMultiUserWatchlist();
+  const scoped = backing.forOwner(options?.ownerId ?? "local");
+  const server = createMcpServer(scoped, taxonomy, { authMode: options?.authMode ?? "personal" });
   const client = new Client({ name: "bingetracker-unit-tests", version: "1.0.0" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 
   t.after(async () => {
     await client.close();
     await server.close();
-    await store.close();
   });
 
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
-  return { client, store };
+  return { client, backing, scoped };
 }
 
 async function success(client: Client, name: string, args: Record<string, unknown> = {}) {
@@ -224,27 +52,131 @@ async function rejectTool(client: Client, name: string, args: Record<string, unk
   assert.equal(result.isError, true, JSON.stringify(result));
 }
 
-test("validates configuration and database schema extraction", () => {
+test("validates configuration, deployment security guardrails, and database schema extraction", () => {
   const cfg = loadConfig({ DATABASE_URL: "postgresql://user:pass@127.0.0.1:5432/db" });
+  assert.equal(cfg.host, "127.0.0.1");
   assert.equal(cfg.port, 8000);
-  assert.equal(cfg.databaseUrl, "postgresql://user:pass@127.0.0.1:5432/db");
+  assert.equal(cfg.authMode, "personal");
+  assert.equal(cfg.defaultOwnerId, "local");
 
-  const custom = loadConfig({ DATABASE_URL: "postgres://localhost/db?schema=custom", PORT: "3001" });
-  assert.equal(custom.port, 3001);
-  assert.equal(extractSchemaFromUrl(custom.databaseUrl), "custom");
+  const shared = loadConfig({
+    HOST: "0.0.0.0",
+    PORT: "3001",
+    DATABASE_URL: "postgres://localhost/db?schema=custom",
+    AUTH_MODE: "token",
+    API_TOKENS: "alice:alice-secret-token-1234,bob:bob-secret-token-56789",
+    ALLOWED_ORIGINS: "https://app.example.com",
+  });
+  assert.equal(shared.host, "0.0.0.0");
+  assert.equal(shared.port, 3001);
+  assert.equal(shared.authMode, "token");
+  assert.equal(shared.apiTokens.get("alice-secret-token-1234"), "alice");
+  assert.equal(shared.apiTokens.get("bob-secret-token-56789"), "bob");
+  assert.deepEqual(shared.allowedOrigins, ["https://app.example.com"]);
+  assert.equal(extractSchemaFromUrl(shared.databaseUrl), "custom");
   assert.equal(extractSchemaFromUrl("invalid-url"), undefined);
 
+  // Refuses unauthenticated non-loopback shared server
+  assert.throws(
+    () => loadConfig({ HOST: "0.0.0.0", DATABASE_URL: "postgresql://localhost/db" }),
+    /non-loopback host/i,
+  );
+  // Refuses token mode without tokens
+  assert.throws(
+    () => loadConfig({ AUTH_MODE: "token", DATABASE_URL: "postgresql://localhost/db" }),
+    /API_TOKENS/i,
+  );
+  // Rejects short or duplicate tokens
+  assert.throws(() => parseApiTokens("alice:short"), /at least 16 characters/i);
+  assert.throws(
+    () => parseApiTokens("alice:same-secret-token-1234,bob:same-secret-token-1234"),
+    /Duplicate token/i,
+  );
   assert.throws(() => loadConfig({}), /DATABASE_URL/i);
   assert.throws(() => loadConfig({ DATABASE_URL: "sqlite://binge.db" }), /postgresql:\/\//i);
   assert.throws(() => loadConfig({ DATABASE_URL: "postgresql://localhost/db", PORT: "70000" }), /PORT/i);
 });
 
-test("normalizes titles with Unicode NFKC and whitespace collapsing", () => {
-  assert.equal(cleanTitle("  Attack   on   Titan "), "Attack on Titan");
-  assert.equal(titleKey("  Ｓｈōｇｕｎ  "), titleKey("shōgun"));
+test("authenticates personal and multi-user token modes cleanly", () => {
+  const personal = new Authenticator({ mode: "personal", defaultOwnerId: "utkarsh" });
+  assert.deepEqual(personal.authenticate(undefined), {
+    ok: true,
+    identity: { ownerId: "utkarsh", authMode: "personal" },
+  });
+  assert.equal(personal.authenticate("Bearer bogus-token-value-1234").ok, false);
+
+  const tokens = parseApiTokens("alice:alice-secret-token-1234,bob:bob-secret-token-56789");
+  const tokenAuth = new Authenticator({ mode: "token", defaultOwnerId: "local", apiTokens: tokens });
+
+  assert.equal(tokenAuth.authenticate(undefined).ok, false);
+  assert.equal(tokenAuth.authenticate("Basic dXNlcjpwYXNz").ok, false);
+  assert.equal(tokenAuth.authenticate("Bearer wrong-token-value-0000").ok, false);
+  assert.deepEqual(tokenAuth.authenticate("Bearer alice-secret-token-1234"), {
+    ok: true,
+    identity: { ownerId: "alice", authMode: "token" },
+  });
+  assert.deepEqual(tokenAuth.authenticate("bearer bob-secret-token-56789"), {
+    ok: true,
+    identity: { ownerId: "bob", authMode: "token" },
+  });
 });
 
-test("discovers all 10 tools, resources, resource template, and prompts", async (t) => {
+test("normalizes titles and rejects invalid progress and statuses at domain layer", () => {
+  assert.equal(cleanTitle("  Attack   on   Titan "), "Attack on Titan");
+  assert.equal(titleKey("  Ｓｈōｇｕｎ  "), titleKey("shōgun"));
+
+  for (const status of VALID_STATUSES) {
+    assert.equal(validateStatus(status), status);
+  }
+  assert.throws(() => validateStatus("banana"), WatchlistError);
+  assert.throws(() => validateStatus("watching"), WatchlistError);
+  assert.throws(() => validateStatus(""), WatchlistError);
+
+  assert.throws(
+    () => validateAddShowInput({ title: "AOT", mediaType: "anime", genre: "shonen", status: "banana" as never }),
+    WatchlistError,
+  );
+  assert.throws(
+    () => validateAddShowInput({ title: "AOT", mediaType: "anime", genre: "shonen", status: "Watching", episode: -1 }),
+    WatchlistError,
+  );
+  assert.throws(
+    () => validateAddShowInput({ title: "AOT", mediaType: "anime", genre: "shonen", status: "Watching", season: -2 }),
+    WatchlistError,
+  );
+  assert.throws(
+    () => validateUpdateShowChanges({ episode: -5 }),
+    WatchlistError,
+  );
+  assert.throws(
+    () => validateUpdateShowChanges({ season: 1.5 }),
+    WatchlistError,
+  );
+  assert.throws(
+    () => validateUpdateShowChanges({ season: MAX_SEASON + 1 }),
+    WatchlistError,
+  );
+  assert.throws(
+    () => validateUpdateShowChanges({ episode: MAX_EPISODE + 1 }),
+    WatchlistError,
+  );
+  assert.throws(
+    () => validateUpdateShowChanges({ status: "banana" as never }),
+    WatchlistError,
+  );
+  assert.throws(
+    () => validateUpdateShowChanges({ rating: Number.NaN }),
+    WatchlistError,
+  );
+  assert.deepEqual(validateUpdateShowChanges({ season: 0, episode: 0, rating: 0, status: "Watching" }), {
+    season: 0,
+    episode: 0,
+    rating: 0,
+    status: "Watching",
+  });
+});
+
+test("discovers all 11 tools, resources, resource template, and prompts", async (t) => {
   const { client } = await connectInMemory(t);
 
   const { tools } = await client.listTools();
@@ -259,10 +191,14 @@ test("discovers all 10 tools, resources, resource template, and prompts", async 
     "update_progress",
     "update_show",
     "watchlist_stats",
+    "whoami",
   ]);
   assert.equal(tools.find((tool) => tool.name === "my_list")?.annotations?.readOnlyHint, true);
   assert.equal(tools.find((tool) => tool.name === "watchlist_stats")?.annotations?.readOnlyHint, true);
+  assert.equal(tools.find((tool) => tool.name === "whoami")?.annotations?.readOnlyHint, true);
   assert.equal(tools.find((tool) => tool.name === "delete_show")?.annotations?.destructiveHint, true);
+
+  assert.deepEqual(await success(client, "whoami"), { owner_id: "local", auth_mode: "personal" });
 
   const { resources } = await client.listResources();
   assert.deepEqual(resources.map((res) => res.uri).sort(), ["binge://categories", "binge://stats"]);
@@ -272,6 +208,101 @@ test("discovers all 10 tools, resources, resource template, and prompts", async 
 
   const { prompts } = await client.listPrompts();
   assert.deepEqual(prompts.map((prompt) => prompt.name).sort(), ["recommend_next", "watchlist_review"]);
+});
+
+test("rejects negative progress and invalid statuses via MCP tools without mutating saved data", async (t) => {
+  const { client } = await connectInMemory(t);
+
+  await rejectTool(client, "add_show", {
+    title: "Broken Show",
+    show_type: "anime",
+    status: "banana",
+  });
+  await rejectTool(client, "add_show", {
+    title: "Negative Ep Show",
+    show_type: "anime",
+    episode: -3,
+  });
+  await rejectTool(client, "add_show", {
+    title: "Negative Season Show",
+    show_type: "anime",
+    season: -1,
+  });
+
+  const { id } = await success(client, "add_show", {
+    title: "Steins;Gate",
+    show_type: "anime",
+    genre: "seinen",
+    status: "Watching",
+    season: 1,
+    episode: 5,
+  });
+
+  await rejectTool(client, "update_progress", { entry_id: id, season: 1, episode: -1 });
+  await rejectTool(client, "update_progress", { entry_id: id, season: -2, episode: 5 });
+  await rejectTool(client, "update_progress", { entry_id: id, season: 1, episode: 6, status: "banana" });
+  await rejectTool(client, "update_progress", { entry_id: id, season: 1.5, episode: 6 });
+  await rejectTool(client, "set_status", { entry_id: id, status: "banana" });
+
+  const intact = showSchema.parse(await success(client, "get_show", { entry_id: id }));
+  assert.deepEqual([intact.season, intact.episode, intact.status], [1, 5, "Watching"]);
+});
+
+test("isolates watchlists completely between authenticated users sharing one store", async (t) => {
+  const sharedStore = new MemoryMultiUserWatchlist();
+  const alice = await connectInMemory(t, { store: sharedStore, ownerId: "alice", authMode: "token" });
+  const bob = await connectInMemory(t, { store: sharedStore, ownerId: "bob", authMode: "token" });
+
+  assert.deepEqual(await success(alice.client, "whoami"), { owner_id: "alice", auth_mode: "token" });
+  assert.deepEqual(await success(bob.client, "whoami"), { owner_id: "bob", auth_mode: "token" });
+
+  const aliceAdded = await success(alice.client, "add_show", {
+    title: "Attack on Titan",
+    show_type: "anime",
+    genre: "shonen",
+    status: "Watching",
+    season: 4,
+    episode: 12,
+    notes: "Alice private note",
+  });
+  await success(alice.client, "rate_show", { entry_id: aliceAdded.id, rating: 9.5 });
+
+  // Bob can add the exact same title independently with his own state
+  const bobAdded = await success(bob.client, "add_show", {
+    title: "Attack on Titan",
+    show_type: "anime",
+    genre: "seinen",
+    status: "Plan to Watch",
+  });
+  assert.notEqual(aliceAdded.id, bobAdded.id);
+
+  // Bob cannot read, modify, or delete Alice's entry ID (IDOR protection)
+  await rejectTool(bob.client, "get_show", { entry_id: aliceAdded.id });
+  await rejectTool(bob.client, "update_progress", { entry_id: aliceAdded.id, season: 1, episode: 1 });
+  await rejectTool(bob.client, "update_show", { entry_id: aliceAdded.id, notes: "hijacked" });
+  await rejectTool(bob.client, "rate_show", { entry_id: aliceAdded.id, rating: 1 });
+  await rejectTool(bob.client, "set_status", { entry_id: aliceAdded.id, status: "Dropped" });
+  await rejectTool(bob.client, "delete_show", { entry_id: aliceAdded.id });
+  await assert.rejects(() => bob.client.readResource({ uri: `binge://shows/${aliceAdded.id}` }));
+
+  // Lists, stats, resources, and prompts are strictly scoped per owner
+  const aliceList = await success(alice.client, "my_list");
+  const bobList = await success(bob.client, "my_list");
+  assert.equal(aliceList.total, 1);
+  assert.equal(bobList.total, 1);
+  assert.equal(showSchema.array().parse(aliceList.items)[0].notes, "Alice private note");
+  assert.equal(showSchema.array().parse(bobList.items)[0].notes, null);
+
+  const aliceStats = watchlistStatsSchema.parse(await success(alice.client, "watchlist_stats"));
+  const bobStats = watchlistStatsSchema.parse(await success(bob.client, "watchlist_stats"));
+  assert.equal(aliceStats.total_episodes_watched, 12);
+  assert.equal(aliceStats.average_rating, 9.5);
+  assert.equal(bobStats.total_episodes_watched, 0);
+  assert.equal(bobStats.average_rating, null);
+
+  const bobResources = await bob.client.listResources();
+  assert(!bobResources.resources.some((r) => r.uri === `binge://shows/${aliceAdded.id}`));
+  assert(bobResources.resources.some((r) => r.uri === `binge://shows/${bobAdded.id}`));
 });
 
 test("supports full CRUD, pagination, sorting, analytics, resources, and prompts", async (t) => {

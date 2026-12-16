@@ -17,8 +17,9 @@ enum ShowStatus {
 
 model Show {
   id          Int        @id @default(autoincrement())
+  ownerId     String     @default("local") @map("owner_id")
   title       String
-  titleKey    String     @unique @map("title_key")
+  titleKey    String     @map("title_key")
   type        String
   genre       String     @default("other")
   status      ShowStatus @default(PLAN_TO_WATCH)
@@ -29,10 +30,11 @@ model Show {
   createdAt   DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
   lastUpdated DateTime   @default(now()) @updatedAt @map("last_updated") @db.Timestamptz(3)
 
-  @@index([status])
-  @@index([type])
-  @@index([genre])
-  @@index([lastUpdated(sort: Desc), id(sort: Desc)])
-  @@index([rating(sort: Desc)])
+  @@unique([ownerId, titleKey])
+  @@index([ownerId, status])
+  @@index([ownerId, type])
+  @@index([ownerId, genre])
+  @@index([ownerId, lastUpdated(sort: Desc), id(sort: Desc)])
+  @@index([ownerId, rating(sort: Desc)])
   @@map("shows")
 }

@@ -26,6 +26,10 @@ export function createPrismaClient(
     connectionString: databaseUrl,
     max: options?.max ?? 10,
   });
+  pool.on("error", (error) => {
+    console.error("PostgreSQL pool error:", error);
+  });
+
   const schema = options?.schema ?? extractSchemaFromUrl(databaseUrl);
   const adapter = new PrismaPg(pool, schema ? { schema } : undefined);
   const prisma = new PrismaClient({ adapter });

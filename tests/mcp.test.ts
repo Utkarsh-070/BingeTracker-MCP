@@ -7,16 +7,18 @@ import { test, type TestContext } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import pg from "pg";
-import { createHttpServer, host } from "../src/http.js";
-import { showSchema, watchlistStatsSchema } from "../src/models.js";
+import { Authenticator, parseApiTokens } from "../src/auth.js";
+import { createHttpServer, host, type HttpServerOptions } from "../src/http.js";
+import { showSchema, WatchlistError, watchlistStatsSchema } from "../src/models.js";
 import { createMcpServer } from "../src/server.js";
 import { PrismaWatchlist } from "../src/watchlist.js";
 
 const taxonomy = { anime: ["shonen", "seinen", "other"], movies: ["sci_fi", "other"] };
-const migrationSql = readFileSync(
-  new URL("../../prisma/migrations/20261203000000_init/migration.sql", import.meta.url),
-  "utf8",
-);
+const migrationSqlFiles = [
+  "../../prisma/migrations/20261203000000_init/migration.sql",
+  "../../prisma/migrations/20261217000000_add_owner_isolation/migration.sql",
+].map((relativePath) => readFileSync(new URL(relativePath, import.meta.url), "utf8"));
+
 const dbUrl = process.env.TEST_DATABASE_URL?.trim() || process.env.DATABASE_URL?.trim();
 
 let probePromise: Promise<boolean> | undefined;
@@ -43,7 +45,7 @@ async function isPostgresAvailable(): Promise<boolean> {
   return probePromise;
 }
 
-async function connect(t: TestContext) {
+async function setupServer(t: TestContext, httpOptions?: HttpServerOptions) {
   if (!(await isPostgresAvailable()) || !dbUrl) {
     t.skip("PostgreSQL unavailable — configure DATABASE_URL or TEST_DATABASE_URL to run integration tests.");
     return null;
@@ -55,19 +57,23 @@ async function connect(t: TestContext) {
   try {
     await clientConn.query(`CREATE SCHEMA "${schema}"`);
     await clientConn.query(`SET search_path TO "${schema}"`);
-    await clientConn.query(migrationSql);
+    for (const sql of migrationSqlFiles) {
+      await clientConn.query(sql);
+    }
   } finally {
     clientConn.release();
   }
 
   const watchlist = PrismaWatchlist.connect(dbUrl, { schema });
-  const http = createHttpServer(() => createMcpServer(watchlist, taxonomy), {
-    checkHealth: () => watchlist.ping(),
-  });
-  const client = new Client({ name: "bingetracker-pg-tests", version: "1.0.0" });
+  const http = createHttpServer(
+    (identity) => createMcpServer(watchlist.forOwner(identity.ownerId), taxonomy, { authMode: identity.authMode }),
+    {
+      checkHealth: () => watchlist.ping(),
+      ...httpOptions,
+    },
+  );
 
   t.after(async () => {
-    await client.close();
     await new Promise<void>((resolve) => http.close(() => resolve()));
     await watchlist.close();
     await adminPool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
@@ -79,8 +85,27 @@ async function connect(t: TestContext) {
   const address = http.address();
   assert(address && typeof address === "object");
   const url = new URL(`http://${host}:${address.port}/mcp`);
-  await client.connect(new StreamableHTTPClientTransport(url));
-  return { client, url, watchlist };
+  return { url, watchlist };
+}
+
+async function connectClient(t: TestContext, url: URL, bearerToken?: string) {
+  const client = new Client({ name: "bingetracker-pg-tests", version: "1.0.0" });
+  const transport = new StreamableHTTPClientTransport(
+    url,
+    bearerToken ? { requestInit: { headers: { Authorization: `Bearer ${bearerToken}` } } } : undefined,
+  );
+  t.after(async () => {
+    await client.close();
+  });
+  await client.connect(transport);
+  return client;
+}
+
+async function connect(t: TestContext) {
+  const server = await setupServer(t);
+  if (!server) return null;
+  const client = await connectClient(t, server.url);
+  return { client, url: server.url, watchlist: server.watchlist };
 }
 
 async function success(client: Client, name: string, args: Record<string, unknown> = {}) {
@@ -111,6 +136,7 @@ test("discovers tools, resources, templates, and prompts over Streamable HTTP", 
     "update_progress",
     "update_show",
     "watchlist_stats",
+    "whoami",
   ]);
   assert.equal(tools.find(({ name }) => name === "my_list")?.annotations?.readOnlyHint, true);
 
@@ -160,7 +186,7 @@ test("prevents duplicate normalized titles under concurrent Postgres inserts", a
   assert.equal(showSchema.array().parse((await success(ctx.client, "my_list")).items).length, 1);
 });
 
-test("rejects invalid changes while keeping the saved row intact", async (t) => {
+test("rejects invalid progress and statuses at MCP and repository layers while keeping saved row intact", async (t) => {
   const ctx = await connect(t);
   if (!ctx) return;
 
@@ -168,11 +194,72 @@ test("rejects invalid changes while keeping the saved row intact", async (t) => 
   const before = await success(ctx.client, "my_list");
   await rejectTool(ctx.client, "add_show", { title: "   ", show_type: "movies" });
   await rejectTool(ctx.client, "add_show", { title: "Another title", show_type: "movies", genre: "shonen" });
+  await rejectTool(ctx.client, "add_show", { title: "Negative ep", show_type: "movies", episode: -1 });
   await rejectTool(ctx.client, "update_progress", { title: "Dune", season: -2, episode: 1 });
+  await rejectTool(ctx.client, "update_progress", { title: "Dune", season: 1, episode: -3 });
   await rejectTool(ctx.client, "update_progress", { title: "Dune", season: 1, episode: 2, status: "banana" });
   await rejectTool(ctx.client, "rate_show", { title: "Dune", rating: 11 });
   await rejectTool(ctx.client, "set_status", { entry_id: 999, status: "On Hold" });
+  await rejectTool(ctx.client, "set_status", { title: "Dune", status: "banana" });
+
+  // Direct repository calls also enforce validation
+  const direct = ctx.watchlist.forOwner("local");
+  await assert.rejects(
+    () => direct.update({ title: "Dune" }, { episode: -4 }),
+    WatchlistError,
+  );
+  await assert.rejects(
+    () => direct.update({ title: "Dune" }, { status: "banana" as never }),
+    WatchlistError,
+  );
+
   assert.deepEqual(await success(ctx.client, "my_list"), before);
+});
+
+test("enforces authenticated per-user isolation in PostgreSQL token mode", async (t) => {
+  const tokens = parseApiTokens("alice:alice-secret-token-1234,bob:bob-secret-token-56789");
+  const server = await setupServer(t, {
+    authenticator: new Authenticator({ mode: "token", defaultOwnerId: "local", apiTokens: tokens }),
+  });
+  if (!server) return;
+
+  // Unauthenticated HTTP POST is rejected with 401
+  const unauthRes = await fetch(server.url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+  });
+  assert.equal(unauthRes.status, 401);
+
+  const alice = await connectClient(t, server.url, "alice-secret-token-1234");
+  const bob = await connectClient(t, server.url, "bob-secret-token-56789");
+
+  assert.deepEqual(await success(alice, "whoami"), { owner_id: "alice", auth_mode: "token" });
+  assert.deepEqual(await success(bob, "whoami"), { owner_id: "bob", auth_mode: "token" });
+
+  const aliceShow = await success(alice, "add_show", {
+    title: "Attack on Titan",
+    show_type: "anime",
+    genre: "shonen",
+    status: "Watching",
+    season: 3,
+    episode: 10,
+  });
+  const bobShow = await success(bob, "add_show", {
+    title: "Attack on Titan",
+    show_type: "anime",
+    genre: "seinen",
+    status: "Plan to Watch",
+  });
+  assert.notEqual(aliceShow.id, bobShow.id);
+
+  await rejectTool(bob, "get_show", { entry_id: aliceShow.id });
+  await rejectTool(bob, "delete_show", { entry_id: aliceShow.id });
+
+  const aliceStats = watchlistStatsSchema.parse(await success(alice, "watchlist_stats"));
+  const bobStats = watchlistStatsSchema.parse(await success(bob, "watchlist_stats"));
+  assert.equal(aliceStats.total_episodes_watched, 10);
+  assert.equal(bobStats.total_episodes_watched, 0);
 });
 
 test("handles full CRUD, stats, resources, and prompts against Postgres", async (t) => {

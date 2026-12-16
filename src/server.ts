@@ -1,18 +1,26 @@
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
+import type { AuthMode } from "./auth.js";
 import {
   cleanTitle,
+  episodeSchema,
+  ratingSchema,
+  seasonSchema,
   showSchema,
   sortBySchema,
   sortOrderSchema,
   statusSchema,
+  WatchlistError,
   watchlistStatsSchema,
   type WatchlistStore,
 } from "./models.js";
-import { WatchlistError } from "./watchlist.js";
 
 type Taxonomy = Record<string, string[]>;
+
+export type McpServerOptions = {
+  authMode?: AuthMode;
+};
 
 const titleInput = z.string().min(1).refine((title) => cleanTitle(title) !== "", "Enter a non-blank title.");
 const selector = {
@@ -38,8 +46,13 @@ async function toolResult<T extends Record<string, unknown>>(
   }
 }
 
-export function createMcpServer(watchlist: WatchlistStore, taxonomy: Taxonomy): McpServer {
+export function createMcpServer(
+  watchlist: WatchlistStore,
+  taxonomy: Taxonomy,
+  options?: McpServerOptions,
+): McpServer {
   const mcp = new McpServer({ name: "BingeTracker", version: "1.0.0" });
+  const authMode: AuthMode = options?.authMode ?? "personal";
 
   function genresFor(mediaType: string): string[] {
     if (!Object.hasOwn(taxonomy, mediaType)) {
@@ -58,6 +71,19 @@ export function createMcpServer(watchlist: WatchlistStore, taxonomy: Taxonomy): 
     return genreKey;
   }
 
+  mcp.registerTool("whoami", {
+    description: "Show the authenticated watchlist owner and deployment authentication mode.",
+    inputSchema: {},
+    outputSchema: {
+      owner_id: z.string(),
+      auth_mode: z.enum(["personal", "token"]),
+    },
+    annotations: readOnly,
+  }, () => toolResult(async () => ({
+    owner_id: watchlist.ownerId,
+    auth_mode: authMode,
+  })));
+
   mcp.registerTool("get_genres", {
     description: "List allowed genres for a media type such as anime, tv_series, or movies.",
     inputSchema: { media_type: z.string() },
@@ -69,12 +95,14 @@ export function createMcpServer(watchlist: WatchlistStore, taxonomy: Taxonomy): 
   }));
 
   mcp.registerTool("add_show", {
-    description: "Add a title to the watchlist. Use get_genres for valid media types and genres.",
+    description: "Add a title to your watchlist. Use get_genres for valid media types and genres.",
     inputSchema: {
       title: titleInput,
       show_type: z.string(),
       genre: z.string().default("other"),
       status: statusSchema.default("Plan to Watch"),
+      season: seasonSchema.optional(),
+      episode: episodeSchema.optional(),
       notes: z.string().trim().max(2000).optional(),
     },
     outputSchema: {
@@ -84,7 +112,7 @@ export function createMcpServer(watchlist: WatchlistStore, taxonomy: Taxonomy): 
       show: showSchema,
     },
     annotations: { destructiveHint: false, openWorldHint: false },
-  }, ({ title, show_type, genre, status, notes }) => toolResult(async () => {
+  }, ({ title, show_type, genre, status, season, episode, notes }) => toolResult(async () => {
     const mediaType = show_type.trim().toLowerCase();
     const genreKey = validateGenre(mediaType, genre);
     const displayTitle = cleanTitle(title);
@@ -94,6 +122,8 @@ export function createMcpServer(watchlist: WatchlistStore, taxonomy: Taxonomy): 
       mediaType,
       genre: genreKey,
       status,
+      season,
+      episode,
       notes: normalizedNotes,
     });
     return {
@@ -116,8 +146,8 @@ export function createMcpServer(watchlist: WatchlistStore, taxonomy: Taxonomy): 
     description: "Set the last watched season and episode by title or entry ID. Omit status to preserve it.",
     inputSchema: {
       ...selector,
-      season: z.number().int().nonnegative(),
-      episode: z.number().int().nonnegative(),
+      season: seasonSchema,
+      episode: episodeSchema,
       status: statusSchema.optional(),
     },
     outputSchema: showSchema,
@@ -164,7 +194,7 @@ export function createMcpServer(watchlist: WatchlistStore, taxonomy: Taxonomy): 
 
   mcp.registerTool("rate_show", {
     description: "Rate a title from 0 to 10 (or pass null to clear the rating). Use the title or entry ID.",
-    inputSchema: { ...selector, rating: z.number().min(0).max(10).nullable() },
+    inputSchema: { ...selector, rating: ratingSchema.nullable() },
     outputSchema: showSchema,
     annotations: { openWorldHint: false },
   }, ({ title, entry_id, rating }) =>
@@ -179,7 +209,7 @@ export function createMcpServer(watchlist: WatchlistStore, taxonomy: Taxonomy): 
     toolResult(() => watchlist.update({ title, entry_id }, { status })));
 
   mcp.registerTool("delete_show", {
-    description: "Remove a title from the watchlist by title or entry ID.",
+    description: "Remove a title from your watchlist by title or entry ID.",
     inputSchema: selector,
     outputSchema: {
       id: z.number().int(),
@@ -199,7 +229,7 @@ export function createMcpServer(watchlist: WatchlistStore, taxonomy: Taxonomy): 
   }));
 
   mcp.registerTool("my_list", {
-    description: "List watchlist entries with filtering, sorting, and pagination.",
+    description: "List your watchlist entries with filtering, sorting, and pagination.",
     inputSchema: {
       status: statusSchema.nullish(),
       genre: z.string().nullish(),
@@ -233,7 +263,7 @@ export function createMcpServer(watchlist: WatchlistStore, taxonomy: Taxonomy): 
     ));
 
   mcp.registerTool("watchlist_stats", {
-    description: "Get aggregated watchlist analytics including totals, average rating, episode count, and breakdowns.",
+    description: "Get aggregated watchlist analytics for your watchlist including totals, average rating, episode count, and breakdowns.",
     inputSchema: {},
     outputSchema: watchlistStatsSchema,
     annotations: readOnly,

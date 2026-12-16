@@ -16,7 +16,7 @@
     "build": "prisma generate && tsc",
     "start": "node dist/src/index.js",
     "test": "npm run build && node --test dist/tests/*.test.js",
-    "test:unit": "npm run build && node --test dist/tests/unit.test.js"
+    "test:unit": "npm run build && node --test dist/tests/unit.test.js dist/tests/http.test.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.29.0",

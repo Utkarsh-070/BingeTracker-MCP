@@ -1,8 +1,9 @@
 import "dotenv/config";
 import { readFileSync } from "node:fs";
 import { z } from "zod";
-import { loadConfig } from "./config.js";
-import { createHttpServer, host } from "./http.js";
+import { Authenticator } from "./auth.js";
+import { isLoopbackHost, loadConfig } from "./config.js";
+import { createHttpServer } from "./http.js";
 import { createMcpServer } from "./server.js";
 import { PrismaWatchlist } from "./watchlist.js";
 
@@ -11,12 +12,31 @@ const categories = JSON.parse(readFileSync(new URL("../../categories.json", impo
 const taxonomy = z.record(z.string(), z.array(z.string())).parse(categories);
 
 const watchlist = PrismaWatchlist.connect(config.databaseUrl);
-const http = createHttpServer(() => createMcpServer(watchlist, taxonomy), {
-  checkHealth: () => watchlist.ping(),
+const authenticator = new Authenticator({
+  mode: config.authMode,
+  defaultOwnerId: config.defaultOwnerId,
+  apiTokens: config.apiTokens,
 });
 
-http.listen(config.port, host, () => {
-  console.log(`BingeTracker listening at http://${host}:${config.port}/mcp`);
+const http = createHttpServer(
+  (identity) => createMcpServer(watchlist.forOwner(identity.ownerId), taxonomy, { authMode: identity.authMode }),
+  {
+    authenticator,
+    allowedOrigins: config.allowedOrigins,
+    allowRemoteHost: config.authMode === "token" || !isLoopbackHost(config.host),
+    checkHealth: () => watchlist.ping(),
+  },
+);
+
+http.listen(config.port, config.host, () => {
+  console.log(
+    JSON.stringify({
+      event: "server_started",
+      url: `http://${config.host}:${config.port}/mcp`,
+      auth_mode: config.authMode,
+      owner_count: config.authMode === "token" ? config.apiTokens.size : 1,
+    }),
+  );
 });
 
 let shuttingDown = false;
