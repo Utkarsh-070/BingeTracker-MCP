@@ -378,9 +378,12 @@ export function createMcpServer(
     outputSchema: {
       items: z.array(showSchema),
       total: z.number().int(),
+      unfiltered_total: z.number().int(),
+      filtered: z.boolean(),
       limit: z.number().int(),
       offset: z.number().int(),
       has_more: z.boolean(),
+      message: z.string().nullable(),
     },
     annotations: readOnly,
   }, ({ status, genre, media_type, release_year, provider, query, sort_by, sort_order, limit, offset }) =>

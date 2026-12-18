@@ -152,9 +152,12 @@ export type ShowFilters = {
 export type ShowListResult = {
   items: Show[];
   total: number;
+  unfiltered_total: number;
+  filtered: boolean;
   limit: number;
   offset: number;
   has_more: boolean;
+  message: string | null;
 };
 
 export type AddShowInput = {

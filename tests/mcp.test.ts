@@ -181,6 +181,9 @@ test("preserves title formatting, literal substring search, and pagination in Po
   const missing = await success(ctx.client, "my_list", { query: "missing" });
   assert.deepEqual(missing.items, []);
   assert.equal(missing.total, 0);
+  assert.equal(missing.unfiltered_total, 2);
+  assert.equal(missing.filtered, true);
+  assert(typeof missing.message === "string" && missing.message.includes("No entries matched your filters"));
 });
 
 test("prevents duplicate normalized titles under concurrent Postgres inserts while allowing distinct adaptations", async (t) => {
@@ -318,11 +321,13 @@ test("handles full CRUD, stats, resources, and prompts against Postgres", async 
   });
   assert.equal(progress.status, "Completed");
 
-  const paused = await success(ctx.client, "set_status", { entry_id: id, status: "On Hold" });
+  const paused = showSchema.parse(await success(ctx.client, "set_status", { entry_id: id, status: "On Hold" }));
   assert.deepEqual([paused.season, paused.episode, paused.status], [0, 3, "On Hold"]);
 
-  const rated = await success(ctx.client, "rate_show", { entry_id: id, rating: 0 });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const rated = showSchema.parse(await success(ctx.client, "rate_show", { entry_id: id, rating: 0 }));
   assert.deepEqual([rated.rating, rated.status, rated.episode], [0, "On Hold", 3]);
+  assert(rated.last_updated > paused.last_updated);
 
   const edited = showSchema.parse(await success(ctx.client, "update_show", {
     entry_id: id,

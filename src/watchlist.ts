@@ -218,6 +218,7 @@ class ScopedPrismaWatchlist implements WatchlistStore {
     const sortBy = filters.sort_by ?? "last_updated";
     const sortOrder = filters.sort_order ?? (sortBy === "title" ? "asc" : "desc");
 
+    const queryKey = filters.query !== undefined ? titleKey(filters.query) : "";
     const where: Prisma.ShowWhereInput = { ownerId: this.ownerId };
     if (filters.status !== undefined) {
       where.status = TO_DB_STATUS[validateStatus(filters.status)];
@@ -230,12 +231,17 @@ class ScopedPrismaWatchlist implements WatchlistStore {
     if (filters.provider !== undefined) {
       where.provider = validateProvider(filters.provider);
     }
-    if (filters.query !== undefined) {
-      const key = titleKey(filters.query);
-      if (key !== "") {
-        where.titleKey = { contains: key };
-      }
+    if (queryKey !== "") {
+      where.titleKey = { contains: queryKey };
     }
+
+    const filtered =
+      filters.status !== undefined ||
+      filters.genre !== undefined ||
+      filters.media_type !== undefined ||
+      filters.release_year !== undefined ||
+      filters.provider !== undefined ||
+      queryKey !== "";
 
     let orderBy: Prisma.ShowOrderByWithRelationInput[];
     switch (sortBy) {
@@ -257,17 +263,32 @@ class ScopedPrismaWatchlist implements WatchlistStore {
         break;
     }
 
-    const [rows, total] = await this.db.prisma.$transaction([
-      this.db.prisma.show.findMany({ where, orderBy, take: limit, skip: offset }),
-      this.db.prisma.show.count({ where }),
-    ]);
+    const [rows, total, unfilteredTotal] = filtered
+      ? await this.db.prisma.$transaction([
+          this.db.prisma.show.findMany({ where, orderBy, take: limit, skip: offset }),
+          this.db.prisma.show.count({ where }),
+          this.db.prisma.show.count({ where: { ownerId: this.ownerId } }),
+        ])
+      : await this.db.prisma.$transaction([
+          this.db.prisma.show.findMany({ where, orderBy, take: limit, skip: offset }),
+          this.db.prisma.show.count({ where }),
+        ]).then(([foundRows, foundTotal]) => [foundRows, foundTotal, foundTotal] as const);
+
+    const message = total === 0
+      ? unfilteredTotal === 0
+        ? "Your watchlist is empty."
+        : `No entries matched your filters (${unfilteredTotal} total ${unfilteredTotal === 1 ? "entry" : "entries"} on your watchlist).`
+      : null;
 
     return {
       items: rows.map(toShow),
       total,
+      unfiltered_total: unfilteredTotal,
+      filtered,
       limit,
       offset,
       has_more: offset + rows.length < total,
+      message,
     };
   }
 

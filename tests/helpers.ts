@@ -206,7 +206,16 @@ class ScopedMemoryWatchlist implements WatchlistStore {
     const providerFilter = filters.provider !== undefined ? validateProvider(filters.provider) : undefined;
     const queryKey = filters.query !== undefined ? titleKey(filters.query) : "";
 
-    const filtered = this.ownedRows().filter((show) => {
+    const owned = this.ownedRows();
+    const isFiltered =
+      statusFilter !== undefined ||
+      filters.genre !== undefined ||
+      filters.media_type !== undefined ||
+      releaseYearFilter !== undefined ||
+      providerFilter !== undefined ||
+      queryKey !== "";
+
+    const filtered = owned.filter((show) => {
       if (statusFilter !== undefined && show.status !== statusFilter) return false;
       if (filters.genre !== undefined && show.genre !== filters.genre) return false;
       if (filters.media_type !== undefined && show.type !== filters.media_type) return false;
@@ -245,12 +254,22 @@ class ScopedMemoryWatchlist implements WatchlistStore {
     });
 
     const items = filtered.slice(offset, offset + limit).map((row) => this.stripOwner(row));
+    const unfilteredTotal = owned.length;
+    const message = filtered.length === 0
+      ? unfilteredTotal === 0
+        ? "Your watchlist is empty."
+        : `No entries matched your filters (${unfilteredTotal} total ${unfilteredTotal === 1 ? "entry" : "entries"} on your watchlist).`
+      : null;
+
     return {
       items,
       total: filtered.length,
+      unfiltered_total: unfilteredTotal,
+      filtered: isFiltered,
       limit,
       offset,
       has_more: offset + items.length < filtered.length,
+      message,
     };
   }
 

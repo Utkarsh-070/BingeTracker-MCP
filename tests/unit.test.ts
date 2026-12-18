@@ -418,6 +418,61 @@ test("isolates watchlists completely between authenticated users sharing one sto
   assert(bobResources.resources.some((r) => r.uri === `binge://shows/${bobAdded.id}`));
 });
 
+test("distinguishes empty filtered search from empty watchlist, updates last_updated on rating, and preserves status on progress corrections", async (t) => {
+  const { client } = await connectInMemory(t);
+
+  const empty = await success(client, "my_list");
+  assert.equal(empty.total, 0);
+  assert.equal(empty.unfiltered_total, 0);
+  assert.equal(empty.filtered, false);
+  assert.equal(empty.message, "Your watchlist is empty.");
+
+  const added = await success(client, "add_show", {
+    title: "Frieren",
+    show_type: "anime",
+    genre: "seinen",
+    release_year: 2023,
+    status: "Completed",
+    season: 1,
+    episode: 28,
+  });
+  const saved = showSchema.parse(added.show);
+  assert.equal(saved.rating, null);
+
+  const noMatch = await success(client, "my_list", { query: "nonexistent" });
+  assert.equal(noMatch.total, 0);
+  assert.equal(noMatch.unfiltered_total, 1);
+  assert.equal(noMatch.filtered, true);
+  assert(typeof noMatch.message === "string" && noMatch.message.includes("No entries matched your filters"));
+  assert(!noMatch.message.includes("Your watchlist is empty"));
+
+  const corrected = showSchema.parse(
+    await success(client, "update_progress", { entry_id: saved.id, season: 1, episode: 27 }),
+  );
+  assert.equal(corrected.status, "Completed");
+  assert.equal(corrected.episode, 27);
+
+  const zeroRated = showSchema.parse(
+    await success(client, "rate_show", { entry_id: saved.id, rating: 0 }),
+  );
+  assert.equal(zeroRated.rating, 0);
+  assert(zeroRated.last_updated > corrected.last_updated);
+
+  const statsAfterZero = watchlistStatsSchema.parse(await success(client, "watchlist_stats"));
+  assert.equal(statsAfterZero.rated_shows, 1);
+  assert.equal(statsAfterZero.average_rating, 0);
+
+  const unrated = showSchema.parse(
+    await success(client, "rate_show", { entry_id: saved.id, rating: null }),
+  );
+  assert.equal(unrated.rating, null);
+  assert(unrated.last_updated > zeroRated.last_updated);
+
+  const statsAfterClear = watchlistStatsSchema.parse(await success(client, "watchlist_stats"));
+  assert.equal(statsAfterClear.rated_shows, 0);
+  assert.equal(statsAfterClear.average_rating, null);
+});
+
 test("supports full CRUD, pagination, sorting, analytics, resources, and prompts", async (t) => {
   const { client } = await connectInMemory(t);
 
