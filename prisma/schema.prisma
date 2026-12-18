@@ -22,6 +22,9 @@ model Show {
   titleKey    String     @map("title_key")
   type        String
   genre       String     @default("other")
+  releaseYear Int?       @map("release_year")
+  provider    String?
+  providerId  String?    @map("provider_id")
   status      ShowStatus @default(PLAN_TO_WATCH)
   season      Int        @default(1)
   episode     Int        @default(0)
@@ -30,7 +33,7 @@ model Show {
   createdAt   DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
   lastUpdated DateTime   @default(now()) @updatedAt @map("last_updated") @db.Timestamptz(3)
 
-  @@unique([ownerId, titleKey])
+  @@index([ownerId, titleKey])
   @@index([ownerId, status])
   @@index([ownerId, type])
   @@index([ownerId, genre])

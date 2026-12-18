@@ -1,13 +1,21 @@
 import { createPrismaClient, type DatabaseHandle } from "./db.js";
 import { Prisma, ShowStatus, type Show as PrismaShow } from "./generated/prisma/client.js";
 import {
+  AmbiguousMatchError,
+  buildDisambiguationQuestion,
+  buildSimilarConfirmationQuestion,
   titleKey,
   validateAddShowInput,
   validateOwnerId,
+  validateProvider,
+  validateProviderId,
+  validateReleaseYear,
   validateStatus,
   validateUpdateShowChanges,
   WatchlistError,
   type AddShowInput,
+  type MatchQuery,
+  type MatchSearchResult,
   type MultiUserWatchlistStore,
   type Show,
   type ShowFilters,
@@ -19,7 +27,7 @@ import {
   type WatchlistStore,
 } from "./models.js";
 
-export { WatchlistError };
+export { AmbiguousMatchError, WatchlistError };
 
 const TO_DB_STATUS: Record<Status, ShowStatus> = {
   "Plan to Watch": ShowStatus.PLAN_TO_WATCH,
@@ -43,6 +51,9 @@ function toShow(row: PrismaShow): Show {
     title: row.title,
     type: row.type,
     genre: row.genre,
+    release_year: row.releaseYear,
+    provider: row.provider,
+    provider_id: row.providerId,
     status: FROM_DB_STATUS[row.status],
     season: row.season,
     episode: row.episode,
@@ -67,6 +78,22 @@ function isCheckConstraintError(error: unknown): boolean {
   return candidate.code === "23514" || candidate.cause?.code === "23514";
 }
 
+function formatDuplicateMessage(
+  title: string,
+  mediaType?: string,
+  releaseYear?: number | null,
+  provider?: string | null,
+  providerId?: string | null,
+): string {
+  if (provider && providerId) {
+    return `'${title}' (${provider}:${providerId}) is already on your watchlist.`;
+  }
+  const qualifiers = [mediaType, releaseYear !== undefined && releaseYear !== null ? String(releaseYear) : undefined]
+    .filter((item): item is string => Boolean(item));
+  const suffix = qualifiers.length > 0 ? ` (${qualifiers.join(", ")})` : "";
+  return `'${title}'${suffix} is already on your watchlist.`;
+}
+
 class ScopedPrismaWatchlist implements WatchlistStore {
   readonly ownerId: string;
 
@@ -87,6 +114,9 @@ class ScopedPrismaWatchlist implements WatchlistStore {
           titleKey: titleKey(validated.title),
           type: validated.mediaType,
           genre: validated.genre,
+          releaseYear: validated.releaseYear ?? null,
+          provider: validated.provider ?? null,
+          providerId: validated.providerId ?? null,
           status: TO_DB_STATUS[validated.status],
           season: validated.season ?? 1,
           episode: validated.episode ?? 0,
@@ -96,10 +126,18 @@ class ScopedPrismaWatchlist implements WatchlistStore {
       return toShow(created);
     } catch (error) {
       if (hasPrismaCode(error, "P2002")) {
-        throw new WatchlistError(`'${validated.title}' is already on your watchlist.`);
+        throw new WatchlistError(
+          formatDuplicateMessage(
+            validated.title,
+            validated.mediaType,
+            validated.releaseYear,
+            validated.provider,
+            validated.providerId,
+          ),
+        );
       }
       if (isCheckConstraintError(error)) {
-        throw new WatchlistError("Invalid show data: check season, episode, rating, and status values.");
+        throw new WatchlistError("Invalid show data: check season, episode, rating, release year, provider, and status values.");
       }
       throw error;
     }
@@ -122,6 +160,9 @@ class ScopedPrismaWatchlist implements WatchlistStore {
     }
     if (validated.mediaType !== undefined) data.type = validated.mediaType;
     if (validated.genre !== undefined) data.genre = validated.genre;
+    if (validated.releaseYear !== undefined) data.releaseYear = validated.releaseYear;
+    if (validated.provider !== undefined) data.provider = validated.provider;
+    if (validated.providerId !== undefined) data.providerId = validated.providerId;
     if (validated.status !== undefined) data.status = TO_DB_STATUS[validated.status];
     if (validated.season !== undefined) data.season = validated.season;
     if (validated.episode !== undefined) data.episode = validated.episode;
@@ -135,14 +176,22 @@ class ScopedPrismaWatchlist implements WatchlistStore {
       });
       return toShow(updated);
     } catch (error) {
-      if (hasPrismaCode(error, "P2002") && validated.title !== undefined) {
-        throw new WatchlistError(`'${validated.title}' is already on your watchlist.`);
+      if (hasPrismaCode(error, "P2002")) {
+        throw new WatchlistError(
+          formatDuplicateMessage(
+            validated.title ?? existing.title,
+            validated.mediaType ?? existing.type,
+            validated.releaseYear !== undefined ? validated.releaseYear : existing.releaseYear,
+            validated.provider !== undefined ? validated.provider : existing.provider,
+            validated.providerId !== undefined ? validated.providerId : existing.providerId,
+          ),
+        );
       }
       if (hasPrismaCode(error, "P2025")) {
         throw new WatchlistError(`Watchlist entry ${existing.id} was not found.`);
       }
       if (isCheckConstraintError(error)) {
-        throw new WatchlistError("Invalid progress or rating value.");
+        throw new WatchlistError("Invalid progress, rating, release year, or provider value.");
       }
       throw error;
     }
@@ -175,6 +224,12 @@ class ScopedPrismaWatchlist implements WatchlistStore {
     }
     if (filters.genre !== undefined) where.genre = filters.genre;
     if (filters.media_type !== undefined) where.type = filters.media_type;
+    if (filters.release_year !== undefined) {
+      where.releaseYear = validateReleaseYear(filters.release_year);
+    }
+    if (filters.provider !== undefined) {
+      where.provider = validateProvider(filters.provider);
+    }
     if (filters.query !== undefined) {
       const key = titleKey(filters.query);
       if (key !== "") {
@@ -186,6 +241,9 @@ class ScopedPrismaWatchlist implements WatchlistStore {
     switch (sortBy) {
       case "rating":
         orderBy = [{ rating: { sort: sortOrder, nulls: "last" } }, { lastUpdated: "desc" }, { id: "desc" }];
+        break;
+      case "release_year":
+        orderBy = [{ releaseYear: { sort: sortOrder, nulls: "last" } }, { titleKey: "asc" }, { id: "asc" }];
         break;
       case "title":
         orderBy = [{ titleKey: sortOrder }, { id: sortOrder }];
@@ -210,6 +268,71 @@ class ScopedPrismaWatchlist implements WatchlistStore {
       limit,
       offset,
       has_more: offset + rows.length < total,
+    };
+  }
+
+  async findMatches(query: MatchQuery): Promise<MatchSearchResult> {
+    const key = titleKey(query.title);
+    if (!key) {
+      throw new WatchlistError("Enter a non-blank title.");
+    }
+
+    const hasProvider = query.provider !== undefined;
+    const hasProviderId = query.provider_id !== undefined;
+    if (hasProvider !== hasProviderId) {
+      throw new WatchlistError("Provide both provider and provider_id together, or omit both.");
+    }
+
+    const normalizedType = query.show_type?.trim().toLowerCase() || undefined;
+    const releaseYear = query.release_year !== undefined ? validateReleaseYear(query.release_year) : undefined;
+    const provider = hasProvider ? validateProvider(query.provider) : undefined;
+    const providerId = hasProviderId ? validateProviderId(query.provider_id) : undefined;
+
+    const exactWhere: Prisma.ShowWhereInput = provider && providerId
+      ? { ownerId: this.ownerId, provider, providerId }
+      : {
+          ownerId: this.ownerId,
+          titleKey: key,
+          ...(normalizedType ? { type: normalizedType } : {}),
+          ...(releaseYear !== undefined ? { releaseYear } : {}),
+        };
+
+    const [exactRows, similarRows] = await this.db.prisma.$transaction([
+      this.db.prisma.show.findMany({
+        where: exactWhere,
+        orderBy: [{ releaseYear: { sort: "asc", nulls: "last" } }, { id: "asc" }],
+        take: 10,
+      }),
+      this.db.prisma.show.findMany({
+        where: {
+          ownerId: this.ownerId,
+          titleKey: { contains: key },
+          ...(normalizedType ? { type: normalizedType } : {}),
+        },
+        orderBy: [{ lastUpdated: "desc" }, { id: "desc" }],
+        take: 15,
+      }),
+    ]);
+
+    const exactIds = new Set(exactRows.map((row) => row.id));
+    const exactMatches = exactRows.map(toShow);
+    const similarMatches = similarRows.filter((row) => !exactIds.has(row.id)).slice(0, 10).map(toShow);
+
+    const ambiguous = exactMatches.length > 1;
+    const needsConfirmation = ambiguous || (exactMatches.length === 0 && similarMatches.length > 0);
+    let followUpQuestion: string | null = null;
+    if (ambiguous) {
+      followUpQuestion = buildDisambiguationQuestion(query.title.trim(), exactMatches);
+    } else if (exactMatches.length === 0 && similarMatches.length > 0) {
+      followUpQuestion = buildSimilarConfirmationQuestion(query.title.trim(), similarMatches);
+    }
+
+    return {
+      exact_matches: exactMatches,
+      similar_matches: similarMatches,
+      ambiguous,
+      needs_confirmation: needsConfirmation,
+      follow_up_question: followUpQuestion,
     };
   }
 
@@ -283,27 +406,64 @@ class ScopedPrismaWatchlist implements WatchlistStore {
     await this.db.close();
   }
 
-  private async findEntry({ title, entry_id: entryId }: ShowSelector): Promise<PrismaShow> {
-    if (entryId !== undefined && title === undefined) {
+  private async findEntry(selector: ShowSelector): Promise<PrismaShow> {
+    const hasEntryId = selector.entry_id !== undefined;
+    const hasTitle = selector.title !== undefined;
+    const hasProvider = selector.provider !== undefined;
+    const hasProviderId = selector.provider_id !== undefined;
+
+    if (hasProvider !== hasProviderId) {
+      throw new WatchlistError("Provide both provider and provider_id together, or omit both.");
+    }
+
+    const primaryCount = Number(hasEntryId) + Number(hasTitle) + Number(hasProvider);
+    if (primaryCount !== 1) {
+      throw new WatchlistError("Provide exactly one of: entry_id, provider + provider_id, or title.");
+    }
+
+    if (hasEntryId) {
       const found = await this.db.prisma.show.findFirst({
-        where: { id: entryId, ownerId: this.ownerId },
+        where: { id: selector.entry_id, ownerId: this.ownerId },
       });
-      if (!found) throw new WatchlistError(`Watchlist entry ${entryId} was not found.`);
+      if (!found) throw new WatchlistError(`Watchlist entry ${selector.entry_id} was not found.`);
       return found;
     }
-    if (entryId !== undefined || title === undefined) {
-      throw new WatchlistError("Provide either a title or an entry ID.");
+
+    if (hasProvider && hasProviderId) {
+      const provider = validateProvider(selector.provider);
+      const providerId = validateProviderId(selector.provider_id);
+      const found = await this.db.prisma.show.findFirst({
+        where: { ownerId: this.ownerId, provider, providerId },
+      });
+      if (!found) throw new WatchlistError(`No watchlist entry found for ${provider}:${providerId}.`);
+      return found;
     }
-    const found = await this.db.prisma.show.findUnique({
+
+    const rawTitle = selector.title!;
+    const key = titleKey(rawTitle);
+    if (!key) throw new WatchlistError("Enter a non-blank title.");
+
+    const normalizedType = selector.show_type?.trim().toLowerCase() || undefined;
+    const releaseYear = selector.release_year !== undefined ? validateReleaseYear(selector.release_year) : undefined;
+
+    const matches = await this.db.prisma.show.findMany({
       where: {
-        ownerId_titleKey: {
-          ownerId: this.ownerId,
-          titleKey: titleKey(title),
-        },
+        ownerId: this.ownerId,
+        titleKey: key,
+        ...(normalizedType ? { type: normalizedType } : {}),
+        ...(releaseYear !== undefined ? { releaseYear } : {}),
       },
+      orderBy: [{ releaseYear: { sort: "asc", nulls: "last" } }, { id: "asc" }],
+      take: 10,
     });
-    if (!found) throw new WatchlistError(`'${title}' is not on your watchlist.`);
-    return found;
+
+    if (matches.length === 0) {
+      throw new WatchlistError(`'${rawTitle}' is not on your watchlist.`);
+    }
+    if (matches.length > 1) {
+      throw new AmbiguousMatchError(rawTitle, matches.map(toShow));
+    }
+    return matches[0];
   }
 }
 

@@ -192,7 +192,6 @@ test("enforces Bearer token auth and per-owner isolation over HTTP MCP JSON-RPC"
       },
     });
 
-  // Unauthenticated and invalid tokens get 401
   const missingAuth = await callTool(undefined, "whoami");
   assert.equal(missingAuth.status, 401);
   assert.equal(missingAuth.headers["www-authenticate"], 'Bearer realm="BingeTracker"');
@@ -200,7 +199,6 @@ test("enforces Bearer token auth and per-owner isolation over HTTP MCP JSON-RPC"
   const wrongAuth = await callTool("invalid-secret-token-9999", "whoami");
   assert.equal(wrongAuth.status, 401);
 
-  // Disallowed origin still rejected with 403
   const forbiddenOrigin = await dispatch(handler, {
     headers: {
       host: "api.example.com",
@@ -211,7 +209,6 @@ test("enforces Bearer token auth and per-owner isolation over HTTP MCP JSON-RPC"
   });
   assert.equal(forbiddenOrigin.status, 403);
 
-  // Alice adds a show
   const aliceWho = await callTool("alice-secret-token-1234", "whoami");
   assert.equal(aliceWho.status, 200);
   assert.deepEqual(
@@ -223,12 +220,12 @@ test("enforces Bearer token auth and per-owner isolation over HTTP MCP JSON-RPC"
     title: "Attack on Titan",
     show_type: "anime",
     genre: "shonen",
+    release_year: 2013,
     status: "Watching",
   });
   assert.equal(aliceAdd.status, 200);
   const aliceShowId = (aliceAdd.json() as { result: { structuredContent: { id: number } } }).result.structuredContent.id;
 
-  // Bob sees an empty list and cannot access Alice's show ID
   const bobList = await callTool("bob-secret-token-56789", "my_list");
   assert.equal(bobList.status, 200);
   assert.equal(
@@ -240,7 +237,6 @@ test("enforces Bearer token auth and per-owner isolation over HTTP MCP JSON-RPC"
   assert.equal(bobSteal.status, 200);
   assert.equal((bobSteal.json() as { result: { isError?: boolean } }).result.isError, true);
 
-  // Invalid progress ("banana" / negative episode) rejected over HTTP too
   const badProgress = await callTool("alice-secret-token-1234", "update_progress", {
     entry_id: aliceShowId,
     season: 1,

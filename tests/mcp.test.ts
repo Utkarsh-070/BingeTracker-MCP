@@ -9,14 +9,20 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import pg from "pg";
 import { Authenticator, parseApiTokens } from "../src/auth.js";
 import { createHttpServer, host, type HttpServerOptions } from "../src/http.js";
-import { showSchema, WatchlistError, watchlistStatsSchema } from "../src/models.js";
+import { matchSearchResultSchema, showSchema, WatchlistError, watchlistStatsSchema } from "../src/models.js";
 import { createMcpServer } from "../src/server.js";
 import { PrismaWatchlist } from "../src/watchlist.js";
 
-const taxonomy = { anime: ["shonen", "seinen", "other"], movies: ["sci_fi", "other"] };
+const taxonomy = {
+  anime: ["shonen", "seinen", "other"],
+  tv_series: ["action_adventure", "sci_fi_fantasy", "other"],
+  movies: ["sci_fi", "other"],
+};
+
 const migrationSqlFiles = [
   "../../prisma/migrations/20261203000000_init/migration.sql",
   "../../prisma/migrations/20261217000000_add_owner_isolation/migration.sql",
+  "../../prisma/migrations/20261217010000_media_identity/migration.sql",
 ].map((relativePath) => readFileSync(new URL(relativePath, import.meta.url), "utf8"));
 
 const dbUrl = process.env.TEST_DATABASE_URL?.trim() || process.env.DATABASE_URL?.trim();
@@ -118,16 +124,20 @@ async function success(client: Client, name: string, args: Record<string, unknow
 async function rejectTool(client: Client, name: string, args: Record<string, unknown>) {
   const result = await client.callTool({ name, arguments: args });
   assert.equal(result.isError, true, JSON.stringify(result));
+  return result;
 }
 
-test("discovers tools, resources, templates, and prompts over Streamable HTTP", async (t) => {
+test("discovers tools, instructions, resources, templates, and prompts over Streamable HTTP", async (t) => {
   const ctx = await connect(t);
   if (!ctx) return;
+
+  assert(ctx.client.getInstructions()?.includes("follow-up question"));
 
   const { tools } = await ctx.client.listTools();
   assert.deepEqual(tools.map(({ name }) => name).sort(), [
     "add_show",
     "delete_show",
+    "find_matches",
     "get_genres",
     "get_show",
     "my_list",
@@ -173,7 +183,7 @@ test("preserves title formatting, literal substring search, and pagination in Po
   assert.equal(missing.total, 0);
 });
 
-test("prevents duplicate normalized titles under concurrent Postgres inserts", async (t) => {
+test("prevents duplicate normalized titles under concurrent Postgres inserts while allowing distinct adaptations", async (t) => {
   const ctx = await connect(t);
   if (!ctx) return;
 
@@ -184,13 +194,41 @@ test("prevents duplicate normalized titles under concurrent Postgres inserts", a
   );
   assert.equal(results.filter((result) => result.isError).length, 1);
   assert.equal(showSchema.array().parse((await success(ctx.client, "my_list")).items).length, 1);
+
+  const liveAction = await success(ctx.client, "add_show", {
+    title: "One Piece",
+    show_type: "tv_series",
+    genre: "action_adventure",
+    release_year: 2023,
+    provider: "tmdb",
+    provider_id: "111110",
+  });
+  assert(liveAction.id);
+
+  const matches = matchSearchResultSchema.parse(
+    await success(ctx.client, "find_matches", { title: "One Piece" }),
+  );
+  assert.equal(matches.ambiguous, true);
+  assert.equal(matches.exact_matches.length, 2);
+
+  await rejectTool(ctx.client, "update_progress", { title: "One Piece", season: 1, episode: 2 });
+  const updated = showSchema.parse(
+    await success(ctx.client, "update_progress", {
+      provider: "tmdb",
+      provider_id: "111110",
+      season: 1,
+      episode: 8,
+    }),
+  );
+  assert.equal(updated.id, liveAction.id);
+  assert.equal(updated.episode, 8);
 });
 
 test("rejects invalid progress and statuses at MCP and repository layers while keeping saved row intact", async (t) => {
   const ctx = await connect(t);
   if (!ctx) return;
 
-  await success(ctx.client, "add_show", { title: "Dune", show_type: "movies", genre: "sci_fi" });
+  await success(ctx.client, "add_show", { title: "Dune", show_type: "movies", genre: "sci_fi", release_year: 2021 });
   const before = await success(ctx.client, "my_list");
   await rejectTool(ctx.client, "add_show", { title: "   ", show_type: "movies" });
   await rejectTool(ctx.client, "add_show", { title: "Another title", show_type: "movies", genre: "shonen" });
@@ -202,7 +240,6 @@ test("rejects invalid progress and statuses at MCP and repository layers while k
   await rejectTool(ctx.client, "set_status", { entry_id: 999, status: "On Hold" });
   await rejectTool(ctx.client, "set_status", { title: "Dune", status: "banana" });
 
-  // Direct repository calls also enforce validation
   const direct = ctx.watchlist.forOwner("local");
   await assert.rejects(
     () => direct.update({ title: "Dune" }, { episode: -4 }),
@@ -223,7 +260,6 @@ test("enforces authenticated per-user isolation in PostgreSQL token mode", async
   });
   if (!server) return;
 
-  // Unauthenticated HTTP POST is rejected with 401
   const unauthRes = await fetch(server.url, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
@@ -241,6 +277,7 @@ test("enforces authenticated per-user isolation in PostgreSQL token mode", async
     title: "Attack on Titan",
     show_type: "anime",
     genre: "shonen",
+    release_year: 2013,
     status: "Watching",
     season: 3,
     episode: 10,
@@ -249,6 +286,7 @@ test("enforces authenticated per-user isolation in PostgreSQL token mode", async
     title: "Attack on Titan",
     show_type: "anime",
     genre: "seinen",
+    release_year: 2013,
     status: "Plan to Watch",
   });
   assert.notEqual(aliceShow.id, bobShow.id);
@@ -269,6 +307,7 @@ test("handles full CRUD, stats, resources, and prompts against Postgres", async 
   const { id } = await success(ctx.client, "add_show", {
     title: "Shōgun",
     show_type: "anime",
+    release_year: 2024,
     status: "Completed",
     notes: "Great miniseries",
   });

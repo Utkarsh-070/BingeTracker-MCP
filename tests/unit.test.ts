@@ -7,6 +7,7 @@ import { loadConfig } from "../src/config.js";
 import { extractSchemaFromUrl } from "../src/db.js";
 import {
   cleanTitle,
+  matchSearchResultSchema,
   MAX_EPISODE,
   MAX_SEASON,
   showSchema,
@@ -50,6 +51,7 @@ async function success(client: Client, name: string, args: Record<string, unknow
 async function rejectTool(client: Client, name: string, args: Record<string, unknown>) {
   const result = await client.callTool({ name, arguments: args });
   assert.equal(result.isError, true, JSON.stringify(result));
+  return result;
 }
 
 test("validates configuration, deployment security guardrails, and database schema extraction", () => {
@@ -76,17 +78,14 @@ test("validates configuration, deployment security guardrails, and database sche
   assert.equal(extractSchemaFromUrl(shared.databaseUrl), "custom");
   assert.equal(extractSchemaFromUrl("invalid-url"), undefined);
 
-  // Refuses unauthenticated non-loopback shared server
   assert.throws(
     () => loadConfig({ HOST: "0.0.0.0", DATABASE_URL: "postgresql://localhost/db" }),
     /non-loopback host/i,
   );
-  // Refuses token mode without tokens
   assert.throws(
     () => loadConfig({ AUTH_MODE: "token", DATABASE_URL: "postgresql://localhost/db" }),
     /API_TOKENS/i,
   );
-  // Rejects short or duplicate tokens
   assert.throws(() => parseApiTokens("alice:short"), /at least 16 characters/i);
   assert.throws(
     () => parseApiTokens("alice:same-secret-token-1234,bob:same-secret-token-1234"),
@@ -121,8 +120,10 @@ test("authenticates personal and multi-user token modes cleanly", () => {
   });
 });
 
-test("normalizes titles and rejects invalid progress and statuses at domain layer", () => {
+test("preserves exact title capitalization, rejects blanks, and enforces progress, status, year, and provider rules", () => {
   assert.equal(cleanTitle("  Attack   on   Titan "), "Attack on Titan");
+  assert.equal(cleanTitle("  iOS   Devlog  "), "iOS Devlog");
+  assert.equal(cleanTitle("  IMDb's   Re:ZERO  "), "IMDb's Re:ZERO");
   assert.equal(titleKey("  Ｓｈōｇｕｎ  "), titleKey("shōgun"));
 
   for (const status of VALID_STATUSES) {
@@ -133,6 +134,10 @@ test("normalizes titles and rejects invalid progress and statuses at domain laye
   assert.throws(() => validateStatus(""), WatchlistError);
 
   assert.throws(
+    () => validateAddShowInput({ title: "   \t\n ", mediaType: "anime", genre: "shonen", status: "Watching" }),
+    WatchlistError,
+  );
+  assert.throws(
     () => validateAddShowInput({ title: "AOT", mediaType: "anime", genre: "shonen", status: "banana" as never }),
     WatchlistError,
   );
@@ -142,6 +147,14 @@ test("normalizes titles and rejects invalid progress and statuses at domain laye
   );
   assert.throws(
     () => validateAddShowInput({ title: "AOT", mediaType: "anime", genre: "shonen", status: "Watching", season: -2 }),
+    WatchlistError,
+  );
+  assert.throws(
+    () => validateAddShowInput({ title: "AOT", mediaType: "anime", genre: "shonen", status: "Watching", releaseYear: 1800 }),
+    WatchlistError,
+  );
+  assert.throws(
+    () => validateAddShowInput({ title: "AOT", mediaType: "anime", genre: "shonen", status: "Watching", provider: "tmdb" }),
     WatchlistError,
   );
   assert.throws(
@@ -176,13 +189,17 @@ test("normalizes titles and rejects invalid progress and statuses at domain laye
   });
 });
 
-test("discovers all 11 tools, resources, resource template, and prompts", async (t) => {
+test("discovers all 12 tools, server instructions, resources, resource template, and 3 prompts", async (t) => {
   const { client } = await connectInMemory(t);
+
+  const instructions = client.getInstructions();
+  assert(instructions && instructions.includes("follow-up question"));
 
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map((tool) => tool.name).sort(), [
     "add_show",
     "delete_show",
+    "find_matches",
     "get_genres",
     "get_show",
     "my_list",
@@ -194,6 +211,7 @@ test("discovers all 11 tools, resources, resource template, and prompts", async 
     "whoami",
   ]);
   assert.equal(tools.find((tool) => tool.name === "my_list")?.annotations?.readOnlyHint, true);
+  assert.equal(tools.find((tool) => tool.name === "find_matches")?.annotations?.readOnlyHint, true);
   assert.equal(tools.find((tool) => tool.name === "watchlist_stats")?.annotations?.readOnlyHint, true);
   assert.equal(tools.find((tool) => tool.name === "whoami")?.annotations?.readOnlyHint, true);
   assert.equal(tools.find((tool) => tool.name === "delete_show")?.annotations?.destructiveHint, true);
@@ -207,44 +225,140 @@ test("discovers all 11 tools, resources, resource template, and prompts", async 
   assert.deepEqual(resourceTemplates.map((tpl) => tpl.uriTemplate), ["binge://shows/{id}"]);
 
   const { prompts } = await client.listPrompts();
-  assert.deepEqual(prompts.map((prompt) => prompt.name).sort(), ["recommend_next", "watchlist_review"]);
+  assert.deepEqual(prompts.map((prompt) => prompt.name).sort(), [
+    "confirm_media",
+    "recommend_next",
+    "watchlist_review",
+  ]);
 });
 
-test("rejects negative progress and invalid statuses via MCP tools without mutating saved data", async (t) => {
+test("distinguishes same-title adaptations via type, release year, and provider IDs with follow-up confirmation", async (t) => {
   const { client } = await connectInMemory(t);
 
-  await rejectTool(client, "add_show", {
-    title: "Broken Show",
+  const anime = await success(client, "add_show", {
+    title: "One Piece",
     show_type: "anime",
-    status: "banana",
-  });
-  await rejectTool(client, "add_show", {
-    title: "Negative Ep Show",
-    show_type: "anime",
-    episode: -3,
-  });
-  await rejectTool(client, "add_show", {
-    title: "Negative Season Show",
-    show_type: "anime",
-    season: -1,
+    genre: "shonen",
+    release_year: 1999,
+    provider: "mal",
+    provider_id: "21",
+    status: "Watching",
+    season: 1,
+    episode: 100,
   });
 
-  const { id } = await success(client, "add_show", {
-    title: "Steins;Gate",
+  const needsConfirmAdd = await rejectTool(client, "add_show", {
+    title: "One Piece",
+    show_type: "tv_series",
+    genre: "action_adventure",
+  });
+  const confirmPayload = JSON.parse((needsConfirmAdd.content as Array<{ text: string }>)[0].text);
+  assert.equal(confirmPayload.needs_confirmation, true);
+  assert.equal(confirmPayload.candidates.length, 1);
+  assert(confirmPayload.follow_up_question.includes("follow-up question"));
+
+  const liveAction = await success(client, "add_show", {
+    title: "One Piece",
+    show_type: "tv_series",
+    genre: "action_adventure",
+    release_year: 2023,
+    provider: "tmdb",
+    provider_id: "111110",
+    status: "Completed",
+    season: 1,
+    episode: 8,
+  });
+  assert.notEqual(anime.id, liveAction.id);
+
+  await rejectTool(client, "add_show", {
+    title: "  one   piece ",
+    show_type: "anime",
+    release_year: 1999,
+  });
+  await rejectTool(client, "add_show", {
+    title: "Wan Pisu",
+    show_type: "anime",
+    release_year: 1999,
+    provider: "mal",
+    provider_id: "21",
+  });
+
+  const ambiguous = await rejectTool(client, "update_progress", {
+    title: "One Piece",
+    season: 1,
+    episode: 101,
+  });
+  const ambiguousPayload = JSON.parse((ambiguous.content as Array<{ text: string }>)[0].text);
+  assert.equal(ambiguousPayload.needs_confirmation, true);
+  assert.equal(ambiguousPayload.candidates.length, 2);
+  assert(ambiguousPayload.follow_up_question.includes("1999"));
+  assert(ambiguousPayload.follow_up_question.includes("2023"));
+
+  const matches = matchSearchResultSchema.parse(
+    await success(client, "find_matches", { title: "One Piece" }),
+  );
+  assert.equal(matches.ambiguous, true);
+  assert.equal(matches.needs_confirmation, true);
+  assert.equal(matches.exact_matches.length, 2);
+  assert(matches.follow_up_question !== null);
+
+  const byProvider = showSchema.parse(
+    await success(client, "update_progress", {
+      provider: "mal",
+      provider_id: "21",
+      season: 1,
+      episode: 101,
+    }),
+  );
+  assert.equal(byProvider.id, anime.id);
+  assert.equal(byProvider.episode, 101);
+
+  const byYear = showSchema.parse(
+    await success(client, "get_show", {
+      title: "One Piece",
+      show_type: "tv_series",
+      release_year: 2023,
+    }),
+  );
+  assert.equal(byYear.id, liveAction.id);
+  assert.equal(byYear.episode, 8);
+
+  const confirmPrompt = await client.getPrompt({
+    name: "confirm_media",
+    arguments: { title: "One Piece" },
+  });
+  assert.equal(confirmPrompt.messages.length, 1);
+  assert(confirmPrompt.messages[0].content.type === "text");
+  assert(confirmPrompt.messages[0].content.text.includes("tmdb"));
+});
+
+test("rejects blank titles and invalid progress or statuses while preserving display capitalization", async (t) => {
+  const { client } = await connectInMemory(t);
+
+  await rejectTool(client, "add_show", { title: "", show_type: "anime" });
+  await rejectTool(client, "add_show", { title: "   \t\n ", show_type: "anime" });
+  await rejectTool(client, "add_show", { title: "Broken Show", show_type: "anime", status: "banana" });
+  await rejectTool(client, "add_show", { title: "Negative Ep Show", show_type: "anime", episode: -3 });
+  await rejectTool(client, "add_show", { title: "Negative Season Show", show_type: "anime", season: -1 });
+
+  const added = await success(client, "add_show", {
+    title: "  Re:ZERO  -  iOS  &  IMDb's  STEINS;GATE  ",
     show_type: "anime",
     genre: "seinen",
     status: "Watching",
     season: 1,
     episode: 5,
   });
+  const saved = showSchema.parse(added.show);
+  assert.equal(saved.title, "Re:ZERO - iOS & IMDb's STEINS;GATE");
 
-  await rejectTool(client, "update_progress", { entry_id: id, season: 1, episode: -1 });
-  await rejectTool(client, "update_progress", { entry_id: id, season: -2, episode: 5 });
-  await rejectTool(client, "update_progress", { entry_id: id, season: 1, episode: 6, status: "banana" });
-  await rejectTool(client, "update_progress", { entry_id: id, season: 1.5, episode: 6 });
-  await rejectTool(client, "set_status", { entry_id: id, status: "banana" });
+  await rejectTool(client, "update_progress", { entry_id: saved.id, season: 1, episode: -1 });
+  await rejectTool(client, "update_progress", { entry_id: saved.id, season: -2, episode: 5 });
+  await rejectTool(client, "update_progress", { entry_id: saved.id, season: 1, episode: 6, status: "banana" });
+  await rejectTool(client, "update_progress", { entry_id: saved.id, season: 1.5, episode: 6 });
+  await rejectTool(client, "set_status", { entry_id: saved.id, status: "banana" });
 
-  const intact = showSchema.parse(await success(client, "get_show", { entry_id: id }));
+  const intact = showSchema.parse(await success(client, "get_show", { entry_id: saved.id }));
   assert.deepEqual([intact.season, intact.episode, intact.status], [1, 5, "Watching"]);
 });
 
@@ -260,6 +374,7 @@ test("isolates watchlists completely between authenticated users sharing one sto
     title: "Attack on Titan",
     show_type: "anime",
     genre: "shonen",
+    release_year: 2013,
     status: "Watching",
     season: 4,
     episode: 12,
@@ -267,16 +382,15 @@ test("isolates watchlists completely between authenticated users sharing one sto
   });
   await success(alice.client, "rate_show", { entry_id: aliceAdded.id, rating: 9.5 });
 
-  // Bob can add the exact same title independently with his own state
   const bobAdded = await success(bob.client, "add_show", {
     title: "Attack on Titan",
     show_type: "anime",
     genre: "seinen",
+    release_year: 2013,
     status: "Plan to Watch",
   });
   assert.notEqual(aliceAdded.id, bobAdded.id);
 
-  // Bob cannot read, modify, or delete Alice's entry ID (IDOR protection)
   await rejectTool(bob.client, "get_show", { entry_id: aliceAdded.id });
   await rejectTool(bob.client, "update_progress", { entry_id: aliceAdded.id, season: 1, episode: 1 });
   await rejectTool(bob.client, "update_show", { entry_id: aliceAdded.id, notes: "hijacked" });
@@ -285,7 +399,6 @@ test("isolates watchlists completely between authenticated users sharing one sto
   await rejectTool(bob.client, "delete_show", { entry_id: aliceAdded.id });
   await assert.rejects(() => bob.client.readResource({ uri: `binge://shows/${aliceAdded.id}` }));
 
-  // Lists, stats, resources, and prompts are strictly scoped per owner
   const aliceList = await success(alice.client, "my_list");
   const bobList = await success(bob.client, "my_list");
   assert.equal(aliceList.total, 1);
@@ -312,15 +425,17 @@ test("supports full CRUD, pagination, sorting, analytics, resources, and prompts
     title: "  Attack   on  Titan ",
     show_type: "anime",
     genre: "shonen",
+    release_year: 2013,
     status: "Watching",
     notes: "Season 4 rewatch",
   });
   const firstShow = showSchema.parse(added.show);
   assert.equal(firstShow.title, "Attack on Titan");
+  assert.equal(firstShow.release_year, 2013);
   assert.equal(firstShow.notes, "Season 4 rewatch");
 
-  await success(client, "add_show", { title: "Dune", show_type: "movies", genre: "sci_fi", status: "Completed" });
-  await success(client, "add_show", { title: "Monster", show_type: "anime", genre: "seinen", status: "Plan to Watch" });
+  await success(client, "add_show", { title: "Dune", show_type: "movies", genre: "sci_fi", release_year: 2021, status: "Completed" });
+  await success(client, "add_show", { title: "Monster", show_type: "anime", genre: "seinen", release_year: 2004, status: "Plan to Watch" });
 
   await success(client, "update_progress", { entry_id: firstShow.id, season: 4, episode: 12 });
   const fetched = showSchema.parse(await success(client, "get_show", { title: "attack on titan" }));
@@ -333,10 +448,14 @@ test("supports full CRUD, pagination, sorting, analytics, resources, and prompts
     entry_id: firstShow.id,
     new_title: "Shingeki no Kyojin",
     genre: "seinen",
+    new_provider: "mal",
+    new_provider_id: "16498",
     notes: null,
   }));
   assert.equal(edited.title, "Shingeki no Kyojin");
   assert.equal(edited.genre, "seinen");
+  assert.equal(edited.provider, "mal");
+  assert.equal(edited.provider_id, "16498");
   assert.equal(edited.notes, null);
 
   await success(client, "rate_show", { entry_id: firstShow.id, rating: 9.5 });
@@ -357,6 +476,9 @@ test("supports full CRUD, pagination, sorting, analytics, resources, and prompts
   assert.deepEqual(showSchema.array().parse(page2.items).map((s) => s.title), [
     "Shingeki no Kyojin",
   ]);
+
+  const byYear = await success(client, "my_list", { sort_by: "release_year", sort_order: "asc" });
+  assert.deepEqual(showSchema.array().parse(byYear.items).map((s) => s.release_year), [2004, 2013, 2021]);
 
   const stats = watchlistStatsSchema.parse(await success(client, "watchlist_stats"));
   assert.equal(stats.total_shows, 3);

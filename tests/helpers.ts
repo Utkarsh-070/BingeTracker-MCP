@@ -1,11 +1,19 @@
 import {
+  AmbiguousMatchError,
+  buildDisambiguationQuestion,
+  buildSimilarConfirmationQuestion,
   titleKey,
   validateAddShowInput,
   validateOwnerId,
+  validateProvider,
+  validateProviderId,
+  validateReleaseYear,
   validateStatus,
   validateUpdateShowChanges,
   WatchlistError,
   type AddShowInput,
+  type MatchQuery,
+  type MatchSearchResult,
   type MultiUserWatchlistStore,
   type Show,
   type ShowFilters,
@@ -18,6 +26,7 @@ import {
 
 export const testTaxonomy = {
   anime: ["shonen", "seinen", "other"],
+  tv_series: ["action_adventure", "sci_fi_fantasy", "other"],
   movies: ["sci_fi", "other"],
 };
 
@@ -68,14 +77,53 @@ class ScopedMemoryWatchlist implements WatchlistStore {
     return { ...show };
   }
 
-  async add(input: AddShowInput): Promise<Show> {
-    const validated = validateAddShowInput(input);
-    const key = titleKey(validated.title);
+  private assertUnique(
+    candidate: {
+      title: string;
+      type: string;
+      release_year: number | null;
+      provider: string | null;
+      provider_id: string | null;
+    },
+    excludeId?: number,
+  ): void {
+    const key = titleKey(candidate.title);
     for (const existing of this.ownedRows()) {
-      if (titleKey(existing.title) === key) {
-        throw new WatchlistError(`'${validated.title}' is already on your watchlist.`);
+      if (excludeId !== undefined && existing.id === excludeId) continue;
+      if (
+        titleKey(existing.title) === key &&
+        existing.type === candidate.type &&
+        existing.release_year === candidate.release_year
+      ) {
+        throw new WatchlistError(`'${candidate.title}' is already on your watchlist.`);
+      }
+      if (
+        candidate.provider !== null &&
+        candidate.provider_id !== null &&
+        existing.provider === candidate.provider &&
+        existing.provider_id === candidate.provider_id
+      ) {
+        throw new WatchlistError(
+          `'${candidate.title}' (${candidate.provider}:${candidate.provider_id}) is already on your watchlist.`,
+        );
       }
     }
+  }
+
+  async add(input: AddShowInput): Promise<Show> {
+    const validated = validateAddShowInput(input);
+    const releaseYear = validated.releaseYear ?? null;
+    const provider = validated.provider ?? null;
+    const providerId = validated.providerId ?? null;
+
+    this.assertUnique({
+      title: validated.title,
+      type: validated.mediaType,
+      release_year: releaseYear,
+      provider,
+      provider_id: providerId,
+    });
+
     const timestamp = this.backing.now();
     const row: StoredRow = {
       ownerId: this.ownerId,
@@ -83,6 +131,9 @@ class ScopedMemoryWatchlist implements WatchlistStore {
       title: validated.title,
       type: validated.mediaType,
       genre: validated.genre,
+      release_year: releaseYear,
+      provider,
+      provider_id: providerId,
       status: validated.status,
       season: validated.season ?? 1,
       episode: validated.episode ?? 0,
@@ -102,19 +153,32 @@ class ScopedMemoryWatchlist implements WatchlistStore {
   async update(selector: ShowSelector, changes: UpdateShowChanges): Promise<Show> {
     const validated = validateUpdateShowChanges(changes);
     const existing = this.find(selector);
-    if (validated.title !== undefined) {
-      const nextKey = titleKey(validated.title);
-      for (const other of this.ownedRows()) {
-        if (other.id !== existing.id && titleKey(other.title) === nextKey) {
-          throw new WatchlistError(`'${validated.title}' is already on your watchlist.`);
-        }
-      }
-    }
+
+    const nextTitle = validated.title ?? existing.title;
+    const nextType = validated.mediaType ?? existing.type;
+    const nextReleaseYear = validated.releaseYear === undefined ? existing.release_year : validated.releaseYear;
+    const nextProvider = validated.provider === undefined ? existing.provider : validated.provider;
+    const nextProviderId = validated.providerId === undefined ? existing.provider_id : validated.providerId;
+
+    this.assertUnique(
+      {
+        title: nextTitle,
+        type: nextType,
+        release_year: nextReleaseYear,
+        provider: nextProvider,
+        provider_id: nextProviderId,
+      },
+      existing.id,
+    );
+
     const updated: StoredRow = {
       ...existing,
-      title: validated.title ?? existing.title,
-      type: validated.mediaType ?? existing.type,
+      title: nextTitle,
+      type: nextType,
       genre: validated.genre ?? existing.genre,
+      release_year: nextReleaseYear,
+      provider: nextProvider,
+      provider_id: nextProviderId,
       status: validated.status ?? existing.status,
       season: validated.season ?? existing.season,
       episode: validated.episode ?? existing.episode,
@@ -138,12 +202,16 @@ class ScopedMemoryWatchlist implements WatchlistStore {
     const sortBy = filters.sort_by ?? "last_updated";
     const sortOrder = filters.sort_order ?? (sortBy === "title" ? "asc" : "desc");
     const statusFilter = filters.status !== undefined ? validateStatus(filters.status) : undefined;
+    const releaseYearFilter = filters.release_year !== undefined ? validateReleaseYear(filters.release_year) : undefined;
+    const providerFilter = filters.provider !== undefined ? validateProvider(filters.provider) : undefined;
     const queryKey = filters.query !== undefined ? titleKey(filters.query) : "";
 
     const filtered = this.ownedRows().filter((show) => {
       if (statusFilter !== undefined && show.status !== statusFilter) return false;
       if (filters.genre !== undefined && show.genre !== filters.genre) return false;
       if (filters.media_type !== undefined && show.type !== filters.media_type) return false;
+      if (releaseYearFilter !== undefined && show.release_year !== releaseYearFilter) return false;
+      if (providerFilter !== undefined && show.provider !== providerFilter) return false;
       if (queryKey !== "" && !titleKey(show.title).includes(queryKey)) return false;
       return true;
     });
@@ -156,6 +224,13 @@ class ScopedMemoryWatchlist implements WatchlistStore {
         if (b.rating === null) return -1;
         if (a.rating !== b.rating) return (a.rating - b.rating) * dir;
         return b.last_updated.localeCompare(a.last_updated) || b.id - a.id;
+      }
+      if (sortBy === "release_year") {
+        if (a.release_year === null && b.release_year === null) return titleKey(a.title).localeCompare(titleKey(b.title)) || a.id - b.id;
+        if (a.release_year === null) return 1;
+        if (b.release_year === null) return -1;
+        if (a.release_year !== b.release_year) return (a.release_year - b.release_year) * dir;
+        return titleKey(a.title).localeCompare(titleKey(b.title)) || a.id - b.id;
       }
       if (sortBy === "title") {
         const cmp = titleKey(a.title).localeCompare(titleKey(b.title));
@@ -176,6 +251,65 @@ class ScopedMemoryWatchlist implements WatchlistStore {
       limit,
       offset,
       has_more: offset + items.length < filtered.length,
+    };
+  }
+
+  async findMatches(query: MatchQuery): Promise<MatchSearchResult> {
+    const key = titleKey(query.title);
+    if (!key) throw new WatchlistError("Enter a non-blank title.");
+
+    const hasProvider = query.provider !== undefined;
+    const hasProviderId = query.provider_id !== undefined;
+    if (hasProvider !== hasProviderId) {
+      throw new WatchlistError("Provide both provider and provider_id together, or omit both.");
+    }
+
+    const normalizedType = query.show_type?.trim().toLowerCase() || undefined;
+    const releaseYear = query.release_year !== undefined ? validateReleaseYear(query.release_year) : undefined;
+    const provider = hasProvider ? validateProvider(query.provider) : undefined;
+    const providerId = hasProviderId ? validateProviderId(query.provider_id) : undefined;
+
+    const owned = this.ownedRows();
+    const exactRows = owned
+      .filter((row) => {
+        if (provider && providerId) {
+          return row.provider === provider && row.provider_id === providerId;
+        }
+        if (titleKey(row.title) !== key) return false;
+        if (normalizedType !== undefined && row.type !== normalizedType) return false;
+        if (releaseYear !== undefined && row.release_year !== releaseYear) return false;
+        return true;
+      })
+      .sort((a, b) => (a.release_year ?? 9999) - (b.release_year ?? 9999) || a.id - b.id);
+
+    const exactIds = new Set(exactRows.map((row) => row.id));
+    const similarRows = owned
+      .filter((row) => {
+        if (exactIds.has(row.id)) return false;
+        if (normalizedType !== undefined && row.type !== normalizedType) return false;
+        return titleKey(row.title).includes(key);
+      })
+      .sort((a, b) => b.last_updated.localeCompare(a.last_updated) || b.id - a.id)
+      .slice(0, 10);
+
+    const exactMatches = exactRows.map((row) => this.stripOwner(row));
+    const similarMatches = similarRows.map((row) => this.stripOwner(row));
+    const ambiguous = exactMatches.length > 1;
+    const needsConfirmation = ambiguous || (exactMatches.length === 0 && similarMatches.length > 0);
+
+    let followUpQuestion: string | null = null;
+    if (ambiguous) {
+      followUpQuestion = buildDisambiguationQuestion(query.title.trim(), exactMatches);
+    } else if (exactMatches.length === 0 && similarMatches.length > 0) {
+      followUpQuestion = buildSimilarConfirmationQuestion(query.title.trim(), similarMatches);
+    }
+
+    return {
+      exact_matches: exactMatches,
+      similar_matches: similarMatches,
+      ambiguous,
+      needs_confirmation: needsConfirmation,
+      follow_up_question: followUpQuestion,
     };
   }
 
@@ -215,21 +349,61 @@ class ScopedMemoryWatchlist implements WatchlistStore {
 
   async close(): Promise<void> {}
 
-  private find({ title, entry_id: entryId }: ShowSelector): StoredRow {
-    if (entryId !== undefined && title === undefined) {
-      const found = this.backing.getRows().get(entryId);
+  private find(selector: ShowSelector): StoredRow {
+    const hasEntryId = selector.entry_id !== undefined;
+    const hasTitle = selector.title !== undefined;
+    const hasProvider = selector.provider !== undefined;
+    const hasProviderId = selector.provider_id !== undefined;
+
+    if (hasProvider !== hasProviderId) {
+      throw new WatchlistError("Provide both provider and provider_id together, or omit both.");
+    }
+
+    const primaryCount = Number(hasEntryId) + Number(hasTitle) + Number(hasProvider);
+    if (primaryCount !== 1) {
+      throw new WatchlistError("Provide exactly one of: entry_id, provider + provider_id, or title.");
+    }
+
+    if (hasEntryId) {
+      const found = this.backing.getRows().get(selector.entry_id!);
       if (!found || found.ownerId !== this.ownerId) {
-        throw new WatchlistError(`Watchlist entry ${entryId} was not found.`);
+        throw new WatchlistError(`Watchlist entry ${selector.entry_id} was not found.`);
       }
       return found;
     }
-    if (entryId !== undefined || title === undefined) {
-      throw new WatchlistError("Provide either a title or an entry ID.");
+
+    if (hasProvider && hasProviderId) {
+      const provider = validateProvider(selector.provider);
+      const providerId = validateProviderId(selector.provider_id);
+      const found = this.ownedRows().find(
+        (row) => row.provider === provider && row.provider_id === providerId,
+      );
+      if (!found) throw new WatchlistError(`No watchlist entry found for ${provider}:${providerId}.`);
+      return found;
     }
-    const key = titleKey(title);
-    for (const row of this.ownedRows()) {
-      if (titleKey(row.title) === key) return row;
+
+    const rawTitle = selector.title!;
+    const key = titleKey(rawTitle);
+    if (!key) throw new WatchlistError("Enter a non-blank title.");
+
+    const normalizedType = selector.show_type?.trim().toLowerCase() || undefined;
+    const releaseYear = selector.release_year !== undefined ? validateReleaseYear(selector.release_year) : undefined;
+
+    const matches = this.ownedRows()
+      .filter((row) => {
+        if (titleKey(row.title) !== key) return false;
+        if (normalizedType !== undefined && row.type !== normalizedType) return false;
+        if (releaseYear !== undefined && row.release_year !== releaseYear) return false;
+        return true;
+      })
+      .sort((a, b) => (a.release_year ?? 9999) - (b.release_year ?? 9999) || a.id - b.id);
+
+    if (matches.length === 0) {
+      throw new WatchlistError(`'${rawTitle}' is not on your watchlist.`);
     }
-    throw new WatchlistError(`'${title}' is not on your watchlist.`);
+    if (matches.length > 1) {
+      throw new AmbiguousMatchError(rawTitle, matches.map((row) => this.stripOwner(row)));
+    }
+    return matches[0];
   }
 }
