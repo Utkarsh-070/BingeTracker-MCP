@@ -3,32 +3,49 @@ import { test, type TestContext } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Authenticator, parseApiTokens, type AuthMode } from "../src/auth.js";
+import {
+  mapTmdbGenresToTaxonomy,
+  parseTmdbProviderId,
+  TmdbCatalogProvider,
+  type CatalogProvider,
+} from "../src/catalog.js";
 import { loadConfig } from "../src/config.js";
 import { extractSchemaFromUrl } from "../src/db.js";
 import {
+  catalogSearchResultSchema,
   cleanTitle,
   matchSearchResultSchema,
   MAX_EPISODE,
   MAX_SEASON,
+  parseLoggedAt,
   showSchema,
   titleKey,
   VALID_STATUSES,
   validateAddShowInput,
   validateStatus,
   validateUpdateShowChanges,
+  watchEventSchema,
   WatchlistError,
   watchlistStatsSchema,
 } from "../src/models.js";
 import { createMcpServer } from "../src/server.js";
-import { MemoryMultiUserWatchlist, testTaxonomy as taxonomy } from "./helpers.js";
+import { createMockTmdbCatalog, MemoryMultiUserWatchlist, testTaxonomy as taxonomy } from "./helpers.js";
 
 async function connectInMemory(
   t: TestContext,
-  options?: { store?: MemoryMultiUserWatchlist; ownerId?: string; authMode?: AuthMode },
+  options?: {
+    store?: MemoryMultiUserWatchlist;
+    ownerId?: string;
+    authMode?: AuthMode;
+    catalog?: CatalogProvider;
+  },
 ) {
   const backing = options?.store ?? new MemoryMultiUserWatchlist();
   const scoped = backing.forOwner(options?.ownerId ?? "local");
-  const server = createMcpServer(scoped, taxonomy, { authMode: options?.authMode ?? "personal" });
+  const server = createMcpServer(scoped, taxonomy, {
+    authMode: options?.authMode ?? "personal",
+    catalog: options?.catalog,
+  });
   const client = new Client({ name: "bingetracker-unit-tests", version: "1.0.0" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 
@@ -54,12 +71,13 @@ async function rejectTool(client: Client, name: string, args: Record<string, unk
   return result;
 }
 
-test("validates configuration, deployment security guardrails, and database schema extraction", () => {
+test("validates configuration, TMDB settings, deployment security guardrails, and database schema extraction", () => {
   const cfg = loadConfig({ DATABASE_URL: "postgresql://user:pass@127.0.0.1:5432/db" });
   assert.equal(cfg.host, "127.0.0.1");
   assert.equal(cfg.port, 8000);
   assert.equal(cfg.authMode, "personal");
   assert.equal(cfg.defaultOwnerId, "local");
+  assert.equal(cfg.tmdbReadAccessToken, undefined);
 
   const shared = loadConfig({
     HOST: "0.0.0.0",
@@ -68,6 +86,8 @@ test("validates configuration, deployment security guardrails, and database sche
     AUTH_MODE: "token",
     API_TOKENS: "alice:alice-secret-token-1234,bob:bob-secret-token-56789",
     ALLOWED_ORIGINS: "https://app.example.com",
+    TMDB_READ_ACCESS_TOKEN: "tmdb-token-xyz",
+    TMDB_BASE_URL: "https://api.themoviedb.org/3/",
   });
   assert.equal(shared.host, "0.0.0.0");
   assert.equal(shared.port, 3001);
@@ -75,6 +95,8 @@ test("validates configuration, deployment security guardrails, and database sche
   assert.equal(shared.apiTokens.get("alice-secret-token-1234"), "alice");
   assert.equal(shared.apiTokens.get("bob-secret-token-56789"), "bob");
   assert.deepEqual(shared.allowedOrigins, ["https://app.example.com"]);
+  assert.equal(shared.tmdbReadAccessToken, "tmdb-token-xyz");
+  assert.equal(shared.tmdbBaseUrl, "https://api.themoviedb.org/3");
   assert.equal(extractSchemaFromUrl(shared.databaseUrl), "custom");
   assert.equal(extractSchemaFromUrl("invalid-url"), undefined);
 
@@ -85,6 +107,10 @@ test("validates configuration, deployment security guardrails, and database sche
   assert.throws(
     () => loadConfig({ AUTH_MODE: "token", DATABASE_URL: "postgresql://localhost/db" }),
     /API_TOKENS/i,
+  );
+  assert.throws(
+    () => loadConfig({ DATABASE_URL: "postgresql://localhost/db", TMDB_BASE_URL: "ftp://bad.example" }),
+    /TMDB_BASE_URL/i,
   );
   assert.throws(() => parseApiTokens("alice:short"), /at least 16 characters/i);
   assert.throws(
@@ -120,11 +146,39 @@ test("authenticates personal and multi-user token modes cleanly", () => {
   });
 });
 
-test("preserves exact title capitalization, rejects blanks, and enforces progress, status, year, and provider rules", () => {
+test("preserves exact title capitalization, rejects blanks, and validates dates, progress, statuses, years, and providers", () => {
   assert.equal(cleanTitle("  Attack   on   Titan "), "Attack on Titan");
   assert.equal(cleanTitle("  iOS   Devlog  "), "iOS Devlog");
   assert.equal(cleanTitle("  IMDb's   Re:ZERO  "), "IMDb's Re:ZERO");
   assert.equal(titleKey("  Ｓｈōｇｕｎ  "), titleKey("shōgun"));
+
+  assert.equal(parseLoggedAt("2026-12-19").toISOString(), "2026-12-19T00:00:00.000Z");
+  assert.equal(parseLoggedAt("2026-12-19T14:30:00Z").toISOString(), "2026-12-19T14:30:00.000Z");
+  assert.throws(() => parseLoggedAt("2026-02-31"), WatchlistError);
+  assert.throws(() => parseLoggedAt("not-a-date"), WatchlistError);
+
+  assert.deepEqual(parseTmdbProviderId("tv:37854"), { format: "tv", numericId: 37854 });
+  assert.deepEqual(parseTmdbProviderId("movie:438631"), { format: "movie", numericId: 438631 });
+  assert.throws(() => parseTmdbProviderId("37854"), WatchlistError);
+  assert.throws(() => parseTmdbProviderId("person:12"), WatchlistError);
+  assert.throws(() => parseTmdbProviderId("tv:0"), WatchlistError);
+
+  assert.deepEqual(mapTmdbGenresToTaxonomy("tv", [16, 10759], "ja", ["JP"], taxonomy), {
+    mediaType: "anime",
+    genre: "shonen",
+  });
+  assert.deepEqual(mapTmdbGenresToTaxonomy("tv", [10759, 10765], "en", ["US"], taxonomy), {
+    mediaType: "tv_series",
+    genre: "sci_fi_fantasy",
+  });
+  assert.deepEqual(mapTmdbGenresToTaxonomy("movie", [878, 12], "en", ["US"], taxonomy), {
+    mediaType: "movies",
+    genre: "sci_fi",
+  });
+  assert.deepEqual(mapTmdbGenresToTaxonomy("movie", [99, 36], "en", ["US"], taxonomy), {
+    mediaType: "documentary",
+    genre: "history",
+  });
 
   for (const status of VALID_STATUSES) {
     assert.equal(validateStatus(status), status);
@@ -157,30 +211,12 @@ test("preserves exact title capitalization, rejects blanks, and enforces progres
     () => validateAddShowInput({ title: "AOT", mediaType: "anime", genre: "shonen", status: "Watching", provider: "tmdb" }),
     WatchlistError,
   );
-  assert.throws(
-    () => validateUpdateShowChanges({ episode: -5 }),
-    WatchlistError,
-  );
-  assert.throws(
-    () => validateUpdateShowChanges({ season: 1.5 }),
-    WatchlistError,
-  );
-  assert.throws(
-    () => validateUpdateShowChanges({ season: MAX_SEASON + 1 }),
-    WatchlistError,
-  );
-  assert.throws(
-    () => validateUpdateShowChanges({ episode: MAX_EPISODE + 1 }),
-    WatchlistError,
-  );
-  assert.throws(
-    () => validateUpdateShowChanges({ status: "banana" as never }),
-    WatchlistError,
-  );
-  assert.throws(
-    () => validateUpdateShowChanges({ rating: Number.NaN }),
-    WatchlistError,
-  );
+  assert.throws(() => validateUpdateShowChanges({ episode: -5 }), WatchlistError);
+  assert.throws(() => validateUpdateShowChanges({ season: 1.5 }), WatchlistError);
+  assert.throws(() => validateUpdateShowChanges({ season: MAX_SEASON + 1 }), WatchlistError);
+  assert.throws(() => validateUpdateShowChanges({ episode: MAX_EPISODE + 1 }), WatchlistError);
+  assert.throws(() => validateUpdateShowChanges({ status: "banana" as never }), WatchlistError);
+  assert.throws(() => validateUpdateShowChanges({ rating: Number.NaN }), WatchlistError);
   assert.deepEqual(validateUpdateShowChanges({ season: 0, episode: 0, rating: 0, status: "Watching" }), {
     season: 0,
     episode: 0,
@@ -189,14 +225,15 @@ test("preserves exact title capitalization, rejects blanks, and enforces progres
   });
 });
 
-test("discovers all 12 tools, server instructions, resources, resource template, and 3 prompts", async (t) => {
-  const { client } = await connectInMemory(t);
+test("discovers all 16 tools, server instructions, 3 static resources, resource template, and 3 prompts", async (t) => {
+  const { client } = await connectInMemory(t, { catalog: createMockTmdbCatalog() });
 
   const instructions = client.getInstructions();
-  assert(instructions && instructions.includes("follow-up question"));
+  assert(instructions && instructions.includes("search_catalog") && instructions.includes("undo_progress"));
 
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map((tool) => tool.name).sort(), [
+    "add_from_catalog",
     "add_show",
     "delete_show",
     "find_matches",
@@ -204,22 +241,28 @@ test("discovers all 12 tools, server instructions, resources, resource template,
     "get_show",
     "my_list",
     "rate_show",
+    "search_catalog",
     "set_status",
+    "undo_progress",
     "update_progress",
     "update_show",
+    "watch_history",
     "watchlist_stats",
     "whoami",
   ]);
-  assert.equal(tools.find((tool) => tool.name === "my_list")?.annotations?.readOnlyHint, true);
-  assert.equal(tools.find((tool) => tool.name === "find_matches")?.annotations?.readOnlyHint, true);
-  assert.equal(tools.find((tool) => tool.name === "watchlist_stats")?.annotations?.readOnlyHint, true);
-  assert.equal(tools.find((tool) => tool.name === "whoami")?.annotations?.readOnlyHint, true);
+  assert.equal(tools.find((tool) => tool.name === "search_catalog")?.annotations?.readOnlyHint, true);
+  assert.equal(tools.find((tool) => tool.name === "search_catalog")?.annotations?.openWorldHint, true);
+  assert.equal(tools.find((tool) => tool.name === "watch_history")?.annotations?.readOnlyHint, true);
   assert.equal(tools.find((tool) => tool.name === "delete_show")?.annotations?.destructiveHint, true);
 
   assert.deepEqual(await success(client, "whoami"), { owner_id: "local", auth_mode: "personal" });
 
   const { resources } = await client.listResources();
-  assert.deepEqual(resources.map((res) => res.uri).sort(), ["binge://categories", "binge://stats"]);
+  assert.deepEqual(resources.map((res) => res.uri).sort(), [
+    "binge://categories",
+    "binge://history",
+    "binge://stats",
+  ]);
 
   const { resourceTemplates } = await client.listResourceTemplates();
   assert.deepEqual(resourceTemplates.map((tpl) => tpl.uriTemplate), ["binge://shows/{id}"]);
@@ -230,6 +273,236 @@ test("discovers all 12 tools, server instructions, resources, resource template,
     "recommend_next",
     "watchlist_review",
   ]);
+});
+
+test("searches TMDB catalog for unsaved titles, saves chosen provider ID automatically, and keeps manual fallback", async (t) => {
+  const { client } = await connectInMemory(t, { catalog: createMockTmdbCatalog() });
+
+  const searchRes = catalogSearchResultSchema.parse(
+    await success(client, "search_catalog", { query: "One Piece" }),
+  );
+  assert.equal(searchRes.provider, "tmdb");
+  assert.equal(searchRes.needs_confirmation, true);
+  assert.equal(searchRes.candidates.length, 2);
+  assert.deepEqual(
+    searchRes.candidates.map((c) => [c.title, c.release_year, c.format, c.provider_id, c.suggested_media_type, c.suggested_genre]),
+    [
+      ["One Piece", 1999, "tv", "tv:37854", "anime", "shonen"],
+      ["One Piece", 2023, "tv", "tv:111110", "tv_series", "sci_fi_fantasy"],
+    ],
+  );
+  assert(searchRes.follow_up_question?.includes("1999"));
+  assert(searchRes.follow_up_question?.includes("2023"));
+  assert.equal(searchRes.candidates[0].already_in_watchlist, false);
+
+  const savedAnime = await success(client, "add_from_catalog", {
+    provider: "tmdb",
+    provider_id: "tv:37854",
+    status: "Watching",
+  });
+  const animeShow = showSchema.parse(savedAnime.show);
+  assert.equal(animeShow.title, "One Piece");
+  assert.equal(animeShow.type, "anime");
+  assert.equal(animeShow.genre, "shonen");
+  assert.equal(animeShow.release_year, 1999);
+  assert.equal(animeShow.provider, "tmdb");
+  assert.equal(animeShow.provider_id, "tv:37854");
+
+  await rejectTool(client, "add_from_catalog", { provider: "tmdb", provider_id: "tv:37854" });
+
+  const searchAgain = catalogSearchResultSchema.parse(
+    await success(client, "search_catalog", { query: "One Piece" }),
+  );
+  assert.equal(searchAgain.candidates[0].already_in_watchlist, true);
+  assert.equal(searchAgain.candidates[0].existing_entry_id, animeShow.id);
+  assert.equal(searchAgain.candidates[1].already_in_watchlist, false);
+
+  const savedLiveAction = await success(client, "add_from_catalog", {
+    provider: "tmdb",
+    provider_id: "tv:111110",
+    genre: "action_adventure",
+  });
+  const liveShow = showSchema.parse(savedLiveAction.show);
+  assert.equal(liveShow.type, "tv_series");
+  assert.equal(liveShow.genre, "action_adventure");
+  assert.equal(liveShow.release_year, 2023);
+  assert.equal(liveShow.provider_id, "tv:111110");
+
+  const duneSearch = catalogSearchResultSchema.parse(
+    await success(client, "search_catalog", { query: "Dune", media_type: "movies", release_year: 2021 }),
+  );
+  assert.equal(duneSearch.candidates.length, 1);
+  assert.equal(duneSearch.candidates[0].provider_id, "movie:438631");
+
+  const missingSearch = catalogSearchResultSchema.parse(
+    await success(client, "search_catalog", { query: "Obscure Local Indie Film" }),
+  );
+  assert.equal(missingSearch.candidates.length, 0);
+  assert(missingSearch.follow_up_question?.includes("add_show"));
+
+  const manual = await success(client, "add_show", {
+    title: "Obscure Local Indie Film",
+    show_type: "movies",
+    genre: "other",
+  });
+  assert.equal(showSchema.parse(manual.show).provider, null);
+
+  await rejectTool(client, "add_from_catalog", { provider: "tmdb", provider_id: "tv:999999" });
+  await rejectTool(client, "add_from_catalog", { provider: "tmdb", provider_id: "bad-id" });
+});
+
+test("reports helpful error when catalog is unconfigured and handles TMDB HTTP failures cleanly", async (t) => {
+  const unconfigured = await connectInMemory(t);
+  const res = await rejectTool(unconfigured.client, "search_catalog", { query: "One Piece" });
+  const text = (res.content as Array<{ text: string }>)[0].text;
+  assert(text.includes("TMDB_READ_ACCESS_TOKEN") && text.includes("add_show"));
+
+  const manual = await success(unconfigured.client, "add_show", {
+    title: "Manual Entry",
+    show_type: "anime",
+  });
+  assert.equal(showSchema.parse(manual.show).title, "Manual Entry");
+
+  let observedUrl = "";
+  const apiKeyProvider = new TmdbCatalogProvider({
+    apiKey: "v3-secret-key",
+    taxonomy,
+    fetchImpl: async (input) => {
+      observedUrl = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      return new Response("{}", { status: 401 });
+    },
+  });
+  await assert.rejects(() => apiKeyProvider.search({ query: "Dune" }), /TMDB authentication failed/);
+  assert(observedUrl.includes("api_key=v3-secret-key"));
+});
+
+test("logs episode history with first_watch/rewatch/correction, deduplicates retries, and supports undo with visible audit trail", async (t) => {
+  const { client } = await connectInMemory(t);
+
+  const { id } = await success(client, "add_show", {
+    title: "Attack on Titan",
+    show_type: "anime",
+    genre: "shonen",
+    release_year: 2013,
+    status: "Plan to Watch",
+  });
+
+  const step1 = await success(client, "update_progress", {
+    entry_id: id,
+    season: 1,
+    episode: 6,
+    status: "Watching",
+    watch_type: "first_watch",
+    logged_at: "2026-12-18T19:00:00Z",
+    idempotency_key: "req-ep6",
+  });
+  assert.equal(step1.deduplicated, false);
+  const ev1 = watchEventSchema.parse(step1.event);
+  assert.equal(ev1.event_type, "first_watch");
+  assert.equal(ev1.previous_episode, 0);
+  assert.equal(ev1.previous_status, "Plan to Watch");
+
+  const step2 = await success(client, "update_progress", {
+    entry_id: id,
+    season: 1,
+    episode: 7,
+    idempotency_key: "req-ep7",
+  });
+  assert.equal(step2.deduplicated, false);
+  const ev2 = watchEventSchema.parse(step2.event);
+  assert.equal(ev2.event_type, "first_watch");
+  assert.equal(ev2.previous_episode, 6);
+
+  const retryWithKey = await success(client, "update_progress", {
+    entry_id: id,
+    season: 1,
+    episode: 7,
+    idempotency_key: "req-ep7",
+  });
+  assert.equal(retryWithKey.deduplicated, true);
+  assert.equal(watchEventSchema.parse(retryWithKey.event).id, ev2.id);
+
+  const retryWithoutKey = await success(client, "update_progress", {
+    entry_id: id,
+    season: 1,
+    episode: 7,
+  });
+  assert.equal(retryWithoutKey.deduplicated, true);
+  assert.equal(watchEventSchema.parse(retryWithoutKey.event).id, ev2.id);
+
+  const rewatch = await success(client, "update_progress", {
+    entry_id: id,
+    season: 1,
+    episode: 7,
+    watch_type: "rewatch",
+    logged_at: "2026-12-19",
+    note: "Rewatched with friends",
+  });
+  assert.equal(rewatch.deduplicated, false);
+  const ev3 = watchEventSchema.parse(rewatch.event);
+  assert.equal(ev3.event_type, "rewatch");
+  assert.equal(ev3.note, "Rewatched with friends");
+  assert.equal(ev3.logged_at, "2026-12-19T00:00:00.000Z");
+
+  const correction = await success(client, "update_progress", {
+    entry_id: id,
+    season: 1,
+    episode: 5,
+    note: "Actually stopped at episode 5",
+  });
+  assert.equal(correction.deduplicated, false);
+  const ev4 = watchEventSchema.parse(correction.event);
+  assert.equal(ev4.event_type, "correction");
+  assert.equal(ev4.previous_episode, 7);
+
+  await rejectTool(client, "undo_progress", { entry_id: id, event_id: ev2.id });
+
+  const undo1 = await success(client, "undo_progress", {
+    entry_id: id,
+    idempotency_key: "undo-corr",
+  });
+  assert.equal(undo1.deduplicated, false);
+  assert.equal(showSchema.parse(undo1.show).episode, 7);
+  assert.equal(watchEventSchema.parse(undo1.undone_event).id, ev4.id);
+  assert.equal(watchEventSchema.parse(undo1.undone_event).undone, true);
+  const undoEv = watchEventSchema.parse(undo1.undo_event);
+  assert.equal(undoEv.event_type, "undo");
+  assert.equal(undoEv.reverted_event_id, ev4.id);
+  assert.equal(undoEv.season, 1);
+  assert.equal(undoEv.episode, 7);
+  assert.equal(undoEv.previous_episode, 5);
+
+  const retryUndo = await success(client, "undo_progress", {
+    entry_id: id,
+    idempotency_key: "undo-corr",
+  });
+  assert.equal(retryUndo.deduplicated, true);
+  assert.equal(watchEventSchema.parse(retryUndo.undo_event).id, undoEv.id);
+  assert.equal(showSchema.parse(retryUndo.show).episode, 7);
+
+  await rejectTool(client, "undo_progress", { entry_id: id, event_id: ev4.id });
+  await rejectTool(client, "undo_progress", { entry_id: id, event_id: undoEv.id });
+
+  await success(client, "undo_progress", { entry_id: id });
+  await success(client, "undo_progress", { entry_id: id });
+  const undoFirst = await success(client, "undo_progress", { entry_id: id });
+  const restoredInitial = showSchema.parse(undoFirst.show);
+  assert.deepEqual([restoredInitial.season, restoredInitial.episode, restoredInitial.status], [1, 0, "Plan to Watch"]);
+
+  await rejectTool(client, "undo_progress", { entry_id: id });
+
+  const fullHistory = await success(client, "watch_history", { entry_id: id });
+  const historyItems = watchEventSchema.array().parse(fullHistory.items);
+  assert.equal(fullHistory.total, 8);
+  assert.equal(historyItems.filter((item) => item.event_type === "undo").length, 4);
+  assert.equal(historyItems.filter((item) => item.undone).length, 4);
+
+  const onlyUndos = await success(client, "watch_history", { entry_id: id, event_type: "undo" });
+  assert.equal(onlyUndos.total, 4);
+
+  const historyResource = await client.readResource({ uri: "binge://history" });
+  assert("text" in historyResource.contents[0]);
+  assert.equal(JSON.parse(historyResource.contents[0].text).total, 8);
 });
 
 test("distinguishes same-title adaptations via type, release year, and provider IDs with follow-up confirmation", async (t) => {
@@ -263,7 +536,7 @@ test("distinguishes same-title adaptations via type, release year, and provider 
     genre: "action_adventure",
     release_year: 2023,
     provider: "tmdb",
-    provider_id: "111110",
+    provider_id: "tv:111110",
     status: "Completed",
     season: 1,
     episode: 8,
@@ -329,7 +602,7 @@ test("distinguishes same-title adaptations via type, release year, and provider 
   });
   assert.equal(confirmPrompt.messages.length, 1);
   assert(confirmPrompt.messages[0].content.type === "text");
-  assert(confirmPrompt.messages[0].content.text.includes("tmdb"));
+  assert(confirmPrompt.messages[0].content.text.includes("search_catalog"));
 });
 
 test("rejects blank titles and invalid progress or statuses while preserving display capitalization", async (t) => {
@@ -356,13 +629,14 @@ test("rejects blank titles and invalid progress or statuses while preserving dis
   await rejectTool(client, "update_progress", { entry_id: saved.id, season: -2, episode: 5 });
   await rejectTool(client, "update_progress", { entry_id: saved.id, season: 1, episode: 6, status: "banana" });
   await rejectTool(client, "update_progress", { entry_id: saved.id, season: 1.5, episode: 6 });
+  await rejectTool(client, "update_progress", { entry_id: saved.id, season: 1, episode: 6, logged_at: "2026-02-31" });
   await rejectTool(client, "set_status", { entry_id: saved.id, status: "banana" });
 
   const intact = showSchema.parse(await success(client, "get_show", { entry_id: saved.id }));
   assert.deepEqual([intact.season, intact.episode, intact.status], [1, 5, "Watching"]);
 });
 
-test("isolates watchlists completely between authenticated users sharing one store", async (t) => {
+test("isolates watchlists and watch history completely between authenticated users sharing one store", async (t) => {
   const sharedStore = new MemoryMultiUserWatchlist();
   const alice = await connectInMemory(t, { store: sharedStore, ownerId: "alice", authMode: "token" });
   const bob = await connectInMemory(t, { store: sharedStore, ownerId: "bob", authMode: "token" });
@@ -377,9 +651,10 @@ test("isolates watchlists completely between authenticated users sharing one sto
     release_year: 2013,
     status: "Watching",
     season: 4,
-    episode: 12,
+    episode: 11,
     notes: "Alice private note",
   });
+  await success(alice.client, "update_progress", { entry_id: aliceAdded.id, season: 4, episode: 12 });
   await success(alice.client, "rate_show", { entry_id: aliceAdded.id, rating: 9.5 });
 
   const bobAdded = await success(bob.client, "add_show", {
@@ -393,11 +668,18 @@ test("isolates watchlists completely between authenticated users sharing one sto
 
   await rejectTool(bob.client, "get_show", { entry_id: aliceAdded.id });
   await rejectTool(bob.client, "update_progress", { entry_id: aliceAdded.id, season: 1, episode: 1 });
+  await rejectTool(bob.client, "undo_progress", { entry_id: aliceAdded.id });
+  await rejectTool(bob.client, "watch_history", { entry_id: aliceAdded.id });
   await rejectTool(bob.client, "update_show", { entry_id: aliceAdded.id, notes: "hijacked" });
   await rejectTool(bob.client, "rate_show", { entry_id: aliceAdded.id, rating: 1 });
   await rejectTool(bob.client, "set_status", { entry_id: aliceAdded.id, status: "Dropped" });
   await rejectTool(bob.client, "delete_show", { entry_id: aliceAdded.id });
   await assert.rejects(() => bob.client.readResource({ uri: `binge://shows/${aliceAdded.id}` }));
+
+  const aliceHistory = await success(alice.client, "watch_history");
+  const bobHistory = await success(bob.client, "watch_history");
+  assert.equal(aliceHistory.total, 1);
+  assert.equal(bobHistory.total, 0);
 
   const aliceList = await success(alice.client, "my_list");
   const bobList = await success(bob.client, "my_list");

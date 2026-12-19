@@ -2,11 +2,17 @@ import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mc
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import type { AuthMode } from "./auth.js";
+import type { CatalogProvider } from "./catalog.js";
 import {
   AmbiguousMatchError,
+  buildCatalogSelectionQuestion,
   buildDuplicateTitleConfirmationQuestion,
+  catalogCandidateSchema,
+  catalogSearchResultSchema,
   cleanTitle,
   episodeSchema,
+  eventNoteSchema,
+  idempotencyKeySchema,
   matchSearchResultSchema,
   providerIdSchema,
   providerSchema,
@@ -17,8 +23,11 @@ import {
   sortBySchema,
   sortOrderSchema,
   statusSchema,
+  watchEventSchema,
+  watchEventTypeSchema,
   WatchlistError,
   watchlistStatsSchema,
+  watchLogTypeSchema,
   type WatchlistStore,
 } from "./models.js";
 
@@ -26,12 +35,14 @@ type Taxonomy = Record<string, string[]>;
 
 export type McpServerOptions = {
   authMode?: AuthMode;
+  catalog?: CatalogProvider | CatalogProvider[];
 };
 
 export const SERVER_INSTRUCTIONS = [
-  "Before adding or updating a title that could refer to multiple adaptations, remakes, or formats (such as anime vs. live-action TV series, or movies released in different years), ask the user a brief follow-up question to confirm the exact media type, release year, and optional provider ID (for example: tmdb, imdb, mal, or anilist).",
-  "Use find_matches when checking whether a title already exists or has multiple matching entries on the user's watchlist.",
-  "When a tool returns needs_confirmation with candidates and a follow_up_question, ask the user that follow-up question and retry using entry_id, provider + provider_id, or show_type + release_year (or confirmed: true on add_show).",
+  "When a user asks to add a title they have not saved yet (for example 'Add One Piece'), call search_catalog first if configured, show the matching candidates with title, release year, and format, ask a brief follow-up question to confirm which candidate they want, and then save it with add_from_catalog using the exact provider and provider_id.",
+  "If the catalog is not configured or cannot find the title, fall back to manual entry with add_show after confirming media type and optional release year.",
+  "Use find_matches when checking titles already on the user's watchlist. When any tool returns needs_confirmation with candidates and a follow_up_question, ask the user that follow-up question and retry with entry_id, provider + provider_id, or show_type + release_year (or confirmed: true on add_show).",
+  "When logging watched episodes via update_progress, pass watch_type ('first_watch', 'rewatch', or 'correction') and an idempotency_key so retries do not create duplicate history events. Use watch_history to inspect past logs and undo_progress to revert the latest mistake while preserving the audit trail.",
   "Preserve the user's exact capitalization for display titles; never reject or alter casing on titles like 'iOS', 'IMDb', or 'Re:ZERO'.",
 ].join(" ");
 
@@ -98,6 +109,29 @@ export function createMcpServer(
     { instructions: SERVER_INSTRUCTIONS },
   );
   const authMode: AuthMode = options?.authMode ?? "personal";
+  const catalogs = new Map<string, CatalogProvider>();
+  if (options?.catalog) {
+    const list = Array.isArray(options.catalog) ? options.catalog : [options.catalog];
+    for (const entry of list) {
+      catalogs.set(entry.provider.toLowerCase(), entry);
+    }
+  }
+
+  function resolveCatalog(providerName: string): CatalogProvider {
+    if (catalogs.size === 0) {
+      throw new WatchlistError(
+        "Catalog search is not configured. Set TMDB_READ_ACCESS_TOKEN (or TMDB_API_KEY) in .env to enable TMDB lookups, or use add_show for manual entry.",
+      );
+    }
+    const key = providerName.trim().toLowerCase();
+    const provider = catalogs.get(key);
+    if (!provider) {
+      throw new WatchlistError(
+        `Unknown catalog provider '${key}'. Configured providers: ${[...catalogs.keys()].join(", ")}.`,
+      );
+    }
+    return provider;
+  }
 
   function genresFor(mediaType: string): string[] {
     if (!Object.hasOwn(taxonomy, mediaType)) {
@@ -140,7 +174,7 @@ export function createMcpServer(
   }));
 
   mcp.registerTool("find_matches", {
-    description: "Search your watchlist for exact or similar title matches and get a follow-up question when confirmation is needed to pick the right media.",
+    description: "Search titles already on your watchlist for exact or similar matches and get a follow-up question when confirmation is needed.",
     inputSchema: {
       title: titleInput,
       show_type: z.string().optional(),
@@ -153,8 +187,105 @@ export function createMcpServer(
   }, ({ title, show_type, release_year, provider, provider_id }) =>
     toolResult(() => watchlist.findMatches({ title, show_type, release_year, provider, provider_id })));
 
+  mcp.registerTool("search_catalog", {
+    description: "Search an external media catalog (such as TMDB) for movies and TV shows not yet on your watchlist. Show candidates with title, year, and format so the user can choose one before calling add_from_catalog.",
+    inputSchema: {
+      query: titleInput,
+      media_type: z.string().optional(),
+      release_year: releaseYearSchema.optional(),
+      provider: providerSchema.default("tmdb"),
+      limit: z.number().int().min(1).max(20).optional(),
+    },
+    outputSchema: catalogSearchResultSchema,
+    annotations: { readOnlyHint: true, openWorldHint: true },
+  }, ({ query, media_type, release_year, provider, limit }) => toolResult(async () => {
+    const catalog = resolveCatalog(provider);
+    const cleanedQuery = cleanTitle(query);
+    const [rawCandidates, existingForProvider] = await Promise.all([
+      catalog.search({ query: cleanedQuery, media_type, release_year, limit }),
+      watchlist.list({ provider: catalog.provider, limit: 200 }),
+    ]);
+
+    const existingByProviderId = new Map<string, number>();
+    for (const item of existingForProvider.items) {
+      if (item.provider_id !== null) {
+        existingByProviderId.set(item.provider_id, item.id);
+      }
+    }
+
+    const candidates = rawCandidates.map((candidate) => {
+      const existingId = existingByProviderId.get(candidate.provider_id) ?? null;
+      return {
+        ...candidate,
+        already_in_watchlist: existingId !== null,
+        existing_entry_id: existingId,
+      };
+    });
+
+    return {
+      provider: catalog.provider,
+      query: cleanedQuery,
+      candidates,
+      needs_confirmation: true,
+      follow_up_question: buildCatalogSelectionQuestion(cleanedQuery, candidates),
+    };
+  }));
+
+  mcp.registerTool("add_from_catalog", {
+    description: "Save a title selected from search_catalog using its exact provider and provider_id. Automatically fills title, release year, media type, and genre from the catalog.",
+    inputSchema: {
+      provider: providerSchema.default("tmdb"),
+      provider_id: providerIdSchema,
+      status: statusSchema.default("Plan to Watch"),
+      show_type: z.string().optional(),
+      genre: z.string().optional(),
+      season: seasonSchema.optional(),
+      episode: episodeSchema.optional(),
+      notes: z.string().trim().max(2000).optional(),
+    },
+    outputSchema: {
+      id: z.number().int(),
+      status: z.literal("Added"),
+      msg: z.string(),
+      show: showSchema,
+      catalog_source: catalogCandidateSchema,
+    },
+    annotations: { destructiveHint: false, openWorldHint: true },
+  }, ({ provider, provider_id, status, show_type, genre, season, episode, notes }) => toolResult(async () => {
+    const catalog = resolveCatalog(provider);
+    const candidate = await catalog.getById(provider_id);
+
+    const mediaType = show_type !== undefined ? show_type.trim().toLowerCase() : candidate.suggested_media_type;
+    const targetGenre = genre !== undefined
+      ? genre
+      : (show_type !== undefined && mediaType !== candidate.suggested_media_type ? "other" : candidate.suggested_genre);
+    const genreKey = validateGenre(mediaType, targetGenre);
+    const normalizedNotes = notes && notes.length > 0 ? notes : null;
+
+    const show = await watchlist.add({
+      title: candidate.title,
+      mediaType,
+      genre: genreKey,
+      status,
+      releaseYear: candidate.release_year,
+      provider: candidate.provider,
+      providerId: candidate.provider_id,
+      season,
+      episode,
+      notes: normalizedNotes,
+    });
+
+    return {
+      id: show.id,
+      status: "Added",
+      msg: `Added ${show.title} (${candidate.provider}:${candidate.provider_id}) to your watchlist.`,
+      show,
+      catalog_source: candidate,
+    };
+  }));
+
   mcp.registerTool("add_show", {
-    description: "Add a title to your watchlist with media type, optional release_year, optional provider + provider_id, genre, status, progress, and notes. Ask a follow-up question to confirm media type and release year whenever a title has multiple adaptations.",
+    description: "Manually add a title to your watchlist (use this when the catalog cannot find a title or is unconfigured). Supports release_year, optional provider + provider_id, genre, status, initial progress, and notes.",
     inputSchema: {
       title: titleInput,
       show_type: z.string(),
@@ -238,20 +369,103 @@ export function createMcpServer(
     toolResult(() => watchlist.get({ entry_id, title, show_type, release_year, provider, provider_id })));
 
   mcp.registerTool("update_progress", {
-    description: "Set the last watched season and episode by entry_id, provider + provider_id, or title (with optional show_type / release_year). Omit status to preserve it.",
+    description: "Log episode progress and update current season/episode. Records watch history (first_watch, rewatch, or correction) and deduplicates retries via idempotency_key or identical repeat calls. Omit status to preserve it.",
     inputSchema: {
       ...disambiguatedSelector,
       season: seasonSchema,
       episode: episodeSchema,
       status: statusSchema.optional(),
+      watch_type: watchLogTypeSchema.optional(),
+      logged_at: z.string().optional(),
+      note: eventNoteSchema.optional(),
+      idempotency_key: idempotencyKeySchema.optional(),
     },
-    outputSchema: showSchema,
+    outputSchema: {
+      ...showSchema.shape,
+      event: watchEventSchema,
+      deduplicated: z.boolean(),
+    },
     annotations: { openWorldHint: false },
-  }, ({ entry_id, title, show_type, release_year, provider, provider_id, season, episode, status }) =>
+  }, ({
+    entry_id,
+    title,
+    show_type,
+    release_year,
+    provider,
+    provider_id,
+    season,
+    episode,
+    status,
+    watch_type,
+    logged_at,
+    note,
+    idempotency_key,
+  }) => toolResult(async () => {
+    const result = await watchlist.logProgress(
+      { entry_id, title, show_type, release_year, provider, provider_id },
+      {
+        season,
+        episode,
+        status,
+        watchType: watch_type,
+        loggedAt: logged_at,
+        note: note ?? null,
+        idempotencyKey: idempotency_key,
+      },
+    );
+    return {
+      ...result.show,
+      event: result.event,
+      deduplicated: result.deduplicated,
+    };
+  }));
+
+  mcp.registerTool("watch_history", {
+    description: "View logged episode history (first_watch, rewatch, correction, and undo records) for a specific entry or across your entire watchlist.",
+    inputSchema: {
+      ...disambiguatedSelector,
+      event_type: watchEventTypeSchema.nullish(),
+      limit: z.number().int().min(1).max(200).nullish(),
+      offset: z.number().int().min(0).nullish(),
+    },
+    outputSchema: {
+      items: z.array(watchEventSchema),
+      total: z.number().int(),
+      limit: z.number().int(),
+      offset: z.number().int(),
+      has_more: z.boolean(),
+    },
+    annotations: readOnly,
+  }, ({ entry_id, title, show_type, release_year, provider, provider_id, event_type, limit, offset }) =>
     toolResult(() =>
-      watchlist.update(
+      watchlist.history({
+        selector: { entry_id, title, show_type, release_year, provider, provider_id },
+        event_type: event_type ?? undefined,
+        limit: limit ?? undefined,
+        offset: offset ?? undefined,
+      }),
+    ));
+
+  mcp.registerTool("undo_progress", {
+    description: "Undo the most recent progress update for a title, restoring its prior season, episode, and status while keeping both the original log and undo correction visible in history.",
+    inputSchema: {
+      ...disambiguatedSelector,
+      event_id: z.number().int().positive().optional(),
+      note: eventNoteSchema.optional(),
+      idempotency_key: idempotencyKeySchema.optional(),
+    },
+    outputSchema: {
+      show: showSchema,
+      undone_event: watchEventSchema,
+      undo_event: watchEventSchema,
+      deduplicated: z.boolean(),
+    },
+    annotations: { openWorldHint: false },
+  }, ({ entry_id, title, show_type, release_year, provider, provider_id, event_id, note, idempotency_key }) =>
+    toolResult(() =>
+      watchlist.undoProgress(
         { entry_id, title, show_type, release_year, provider, provider_id },
-        { season, episode, status },
+        { eventId: event_id, note: note ?? null, idempotencyKey: idempotency_key },
       ),
     ));
 
@@ -426,6 +640,16 @@ export function createMcpServer(
     };
   });
 
+  mcp.registerResource("history", "binge://history", {
+    mimeType: "application/json",
+    description: "Recent episode watch history including first watches, rewatches, corrections, and undos.",
+  }, async (uri) => {
+    const recent = await watchlist.history({ limit: 50 });
+    return {
+      contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(recent) }],
+    };
+  });
+
   mcp.registerResource(
     "show",
     new ResourceTemplate("binge://shows/{id}", {
@@ -489,7 +713,7 @@ export function createMcpServer(
             type: "text",
             text: [
               `The user mentioned '${cleanTitle(title)}'. Before adding or modifying it, ask a concise follow-up question to confirm the exact media they mean.`,
-              "Confirm: (1) whether they mean an existing watchlist entry below (by entry_id) or a new entry, (2) the exact media type (for example anime vs. tv_series vs. movies), (3) the release year, and (4) an optional external provider ID (tmdb, imdb, mal, or anilist) if known.",
+              "Confirm: (1) whether they mean an existing watchlist entry below (by entry_id) or a new entry, (2) the exact media type (for example anime vs. tv_series vs. movies), (3) the release year, and (4) an optional external provider ID (use search_catalog when adding new movies or TV shows).",
               "",
               JSON.stringify(matches, null, 2),
             ].join("\n"),

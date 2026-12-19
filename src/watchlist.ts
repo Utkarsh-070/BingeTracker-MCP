@@ -1,19 +1,33 @@
 import { createPrismaClient, type DatabaseHandle } from "./db.js";
-import { Prisma, ShowStatus, type Show as PrismaShow } from "./generated/prisma/client.js";
+import {
+  Prisma,
+  ShowStatus,
+  WatchEventType as DbWatchEventType,
+  type PrismaClient,
+  type Show as PrismaShow,
+  type WatchEvent as PrismaWatchEvent,
+} from "./generated/prisma/client.js";
 import {
   AmbiguousMatchError,
   buildDisambiguationQuestion,
   buildSimilarConfirmationQuestion,
+  inferWatchLogType,
   titleKey,
   validateAddShowInput,
+  validateLogProgressInput,
   validateOwnerId,
   validateProvider,
   validateProviderId,
   validateReleaseYear,
   validateStatus,
+  validateUndoProgressInput,
   validateUpdateShowChanges,
+  validateWatchEventType,
   WatchlistError,
   type AddShowInput,
+  type HistoryFilters,
+  type LogProgressInput,
+  type LogProgressResult,
   type MatchQuery,
   type MatchSearchResult,
   type MultiUserWatchlistStore,
@@ -22,12 +36,19 @@ import {
   type ShowListResult,
   type ShowSelector,
   type Status,
+  type UndoProgressInput,
+  type UndoProgressResult,
   type UpdateShowChanges,
+  type WatchEvent,
+  type WatchEventType,
+  type WatchHistoryResult,
   type WatchlistStats,
   type WatchlistStore,
 } from "./models.js";
 
 export { AmbiguousMatchError, WatchlistError };
+
+type PrismaExecutor = PrismaClient | Prisma.TransactionClient;
 
 const TO_DB_STATUS: Record<Status, ShowStatus> = {
   "Plan to Watch": ShowStatus.PLAN_TO_WATCH,
@@ -43,6 +64,20 @@ const FROM_DB_STATUS: Record<ShowStatus, Status> = {
   [ShowStatus.ON_HOLD]: "On Hold",
   [ShowStatus.COMPLETED]: "Completed",
   [ShowStatus.DROPPED]: "Dropped",
+};
+
+const TO_DB_EVENT_TYPE: Record<WatchEventType, DbWatchEventType> = {
+  first_watch: DbWatchEventType.FIRST_WATCH,
+  rewatch: DbWatchEventType.REWATCH,
+  correction: DbWatchEventType.CORRECTION,
+  undo: DbWatchEventType.UNDO,
+};
+
+const FROM_DB_EVENT_TYPE: Record<DbWatchEventType, WatchEventType> = {
+  [DbWatchEventType.FIRST_WATCH]: "first_watch",
+  [DbWatchEventType.REWATCH]: "rewatch",
+  [DbWatchEventType.CORRECTION]: "correction",
+  [DbWatchEventType.UNDO]: "undo",
 };
 
 function toShow(row: PrismaShow): Show {
@@ -64,6 +99,25 @@ function toShow(row: PrismaShow): Show {
   };
 }
 
+function toWatchEvent(row: PrismaWatchEvent, showTitle: string, undone: boolean): WatchEvent {
+  return {
+    id: row.id,
+    show_id: row.showId,
+    show_title: showTitle,
+    event_type: FROM_DB_EVENT_TYPE[row.eventType],
+    season: row.season,
+    episode: row.episode,
+    status: FROM_DB_STATUS[row.status],
+    previous_season: row.previousSeason,
+    previous_episode: row.previousEpisode,
+    previous_status: FROM_DB_STATUS[row.previousStatus],
+    reverted_event_id: row.revertedEventId,
+    undone,
+    note: row.note,
+    logged_at: row.loggedAt.toISOString(),
+  };
+}
+
 function readGroupCount(count: true | { _all?: number } | undefined): number {
   return typeof count === "object" && count !== null ? (count._all ?? 0) : 0;
 }
@@ -76,6 +130,16 @@ function isCheckConstraintError(error: unknown): boolean {
   if (typeof error !== "object" || error === null) return false;
   const candidate = error as { code?: unknown; cause?: { code?: unknown } };
   return candidate.code === "23514" || candidate.cause?.code === "23514";
+}
+
+function isRetryableConflict(error: unknown, allowUniqueRetry: boolean): boolean {
+  if (hasPrismaCode(error, "P2034")) return true;
+  if (allowUniqueRetry && hasPrismaCode(error, "P2002")) return true;
+  if (typeof error === "object" && error !== null) {
+    const candidate = error as { code?: unknown; cause?: { code?: unknown } };
+    if (candidate.code === "40001" || candidate.cause?.code === "40001") return true;
+  }
+  return false;
 }
 
 function formatDuplicateMessage(
@@ -94,6 +158,18 @@ function formatDuplicateMessage(
   return `'${title}'${suffix} is already on your watchlist.`;
 }
 
+function hasAnySelectorField(selector?: ShowSelector): boolean {
+  if (!selector) return false;
+  return (
+    selector.entry_id !== undefined ||
+    selector.title !== undefined ||
+    selector.show_type !== undefined ||
+    selector.release_year !== undefined ||
+    selector.provider !== undefined ||
+    selector.provider_id !== undefined
+  );
+}
+
 class ScopedPrismaWatchlist implements WatchlistStore {
   readonly ownerId: string;
 
@@ -102,6 +178,27 @@ class ScopedPrismaWatchlist implements WatchlistStore {
     ownerId: string,
   ) {
     this.ownerId = validateOwnerId(ownerId);
+  }
+
+  private async runSerializable<T>(
+    operation: (tx: Prisma.TransactionClient) => Promise<T>,
+    allowUniqueRetry = false,
+  ): Promise<T> {
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        return await this.db.prisma.$transaction(operation, {
+          isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+        });
+      } catch (error) {
+        lastError = error;
+        if (isRetryableConflict(error, allowUniqueRetry) && attempt < 3) {
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw lastError;
   }
 
   async add(input: AddShowInput): Promise<Show> {
@@ -144,13 +241,13 @@ class ScopedPrismaWatchlist implements WatchlistStore {
   }
 
   async get(selector: ShowSelector): Promise<Show> {
-    const row = await this.findEntry(selector);
+    const row = await this.findEntry(this.db.prisma, selector);
     return toShow(row);
   }
 
   async update(selector: ShowSelector, changes: UpdateShowChanges): Promise<Show> {
     const validated = validateUpdateShowChanges(changes);
-    const existing = await this.findEntry(selector);
+    const existing = await this.findEntry(this.db.prisma, selector);
     const data: Prisma.ShowUpdateInput = {
       lastUpdated: new Date(),
     };
@@ -197,8 +294,242 @@ class ScopedPrismaWatchlist implements WatchlistStore {
     }
   }
 
+  async logProgress(selector: ShowSelector, input: LogProgressInput): Promise<LogProgressResult> {
+    const validated = validateLogProgressInput(input);
+
+    return this.runSerializable(async (tx) => {
+      const existing = await this.findEntry(tx, selector);
+      const effectiveStatus = validated.status ?? FROM_DB_STATUS[existing.status];
+      const eventType = validated.watchType ?? inferWatchLogType(
+        existing.season,
+        existing.episode,
+        validated.season,
+        validated.episode,
+      );
+
+      if (validated.idempotencyKey !== undefined) {
+        const previousByKey = await tx.watchEvent.findFirst({
+          where: {
+            ownerId: this.ownerId,
+            showId: existing.id,
+            idempotencyKey: validated.idempotencyKey,
+          },
+          include: { revertedBy: { select: { id: true } } },
+        });
+        if (previousByKey) {
+          return {
+            show: toShow(existing),
+            event: toWatchEvent(previousByKey, existing.title, previousByKey.revertedBy.length > 0),
+            deduplicated: true,
+          };
+        }
+      } else {
+        const latest = await tx.watchEvent.findFirst({
+          where: { ownerId: this.ownerId, showId: existing.id },
+          orderBy: [{ id: "desc" }],
+          include: { revertedBy: { select: { id: true } } },
+        });
+        if (
+          latest &&
+          latest.revertedBy.length === 0 &&
+          FROM_DB_EVENT_TYPE[latest.eventType] === eventType &&
+          existing.season === validated.season &&
+          existing.episode === validated.episode &&
+          FROM_DB_STATUS[existing.status] === effectiveStatus &&
+          latest.season === validated.season &&
+          latest.episode === validated.episode &&
+          FROM_DB_STATUS[latest.status] === effectiveStatus &&
+          latest.note === validated.note &&
+          (validated.loggedAt === undefined || latest.loggedAt.getTime() === validated.loggedAt.getTime())
+        ) {
+          return {
+            show: toShow(existing),
+            event: toWatchEvent(latest, existing.title, false),
+            deduplicated: true,
+          };
+        }
+      }
+
+      const now = new Date();
+      const createdEvent = await tx.watchEvent.create({
+        data: {
+          ownerId: this.ownerId,
+          showId: existing.id,
+          eventType: TO_DB_EVENT_TYPE[eventType],
+          season: validated.season,
+          episode: validated.episode,
+          status: TO_DB_STATUS[effectiveStatus],
+          previousSeason: existing.season,
+          previousEpisode: existing.episode,
+          previousStatus: existing.status,
+          idempotencyKey: validated.idempotencyKey ?? null,
+          note: validated.note,
+          loggedAt: validated.loggedAt ?? now,
+        },
+      });
+
+      const updatedShow = await tx.show.update({
+        where: { id: existing.id, ownerId: this.ownerId },
+        data: {
+          season: validated.season,
+          episode: validated.episode,
+          status: TO_DB_STATUS[effectiveStatus],
+          lastUpdated: now,
+        },
+      });
+
+      return {
+        show: toShow(updatedShow),
+        event: toWatchEvent(createdEvent, updatedShow.title, false),
+        deduplicated: false,
+      };
+    }, validated.idempotencyKey !== undefined);
+  }
+
+  async history(filters: HistoryFilters = {}): Promise<WatchHistoryResult> {
+    const limit = Math.min(Math.max(filters.limit ?? 50, 1), 200);
+    const offset = Math.max(filters.offset ?? 0, 0);
+
+    const where: Prisma.WatchEventWhereInput = { ownerId: this.ownerId };
+    if (hasAnySelectorField(filters.selector)) {
+      const target = await this.findEntry(this.db.prisma, filters.selector!);
+      where.showId = target.id;
+    }
+    if (filters.event_type !== undefined) {
+      where.eventType = TO_DB_EVENT_TYPE[validateWatchEventType(filters.event_type)];
+    }
+
+    const [rows, total] = await this.db.prisma.$transaction([
+      this.db.prisma.watchEvent.findMany({
+        where,
+        include: {
+          show: { select: { title: true } },
+          revertedBy: { select: { id: true } },
+        },
+        orderBy: [{ loggedAt: "desc" }, { id: "desc" }],
+        take: limit,
+        skip: offset,
+      }),
+      this.db.prisma.watchEvent.count({ where }),
+    ]);
+
+    return {
+      items: rows.map((row) => toWatchEvent(row, row.show.title, row.revertedBy.length > 0)),
+      total,
+      limit,
+      offset,
+      has_more: offset + rows.length < total,
+    };
+  }
+
+  async undoProgress(selector: ShowSelector, input: UndoProgressInput = {}): Promise<UndoProgressResult> {
+    const validated = validateUndoProgressInput(input);
+
+    return this.runSerializable(async (tx) => {
+      const existing = await this.findEntry(tx, selector);
+
+      if (validated.idempotencyKey !== undefined) {
+        const previousUndo = await tx.watchEvent.findFirst({
+          where: {
+            ownerId: this.ownerId,
+            showId: existing.id,
+            idempotencyKey: validated.idempotencyKey,
+          },
+          include: { revertedEvent: true },
+        });
+        if (previousUndo) {
+          if (previousUndo.eventType !== DbWatchEventType.UNDO || !previousUndo.revertedEvent) {
+            throw new WatchlistError("That idempotency_key was already used for a different progress event.");
+          }
+          return {
+            show: toShow(existing),
+            undone_event: toWatchEvent(previousUndo.revertedEvent, existing.title, true),
+            undo_event: toWatchEvent(previousUndo, existing.title, false),
+            deduplicated: true,
+          };
+        }
+      }
+
+      const latestActive = await tx.watchEvent.findFirst({
+        where: {
+          ownerId: this.ownerId,
+          showId: existing.id,
+          eventType: { not: DbWatchEventType.UNDO },
+          revertedBy: { none: {} },
+        },
+        orderBy: [{ id: "desc" }],
+      });
+
+      if (validated.eventId !== undefined) {
+        const requested = await tx.watchEvent.findFirst({
+          where: {
+            id: validated.eventId,
+            ownerId: this.ownerId,
+            showId: existing.id,
+          },
+          include: { revertedBy: { select: { id: true } } },
+        });
+        if (!requested) {
+          throw new WatchlistError(`Watch event #${validated.eventId} was not found for '${existing.title}'.`);
+        }
+        if (requested.eventType === DbWatchEventType.UNDO) {
+          throw new WatchlistError(`Watch event #${validated.eventId} is an undo record and cannot be undone.`);
+        }
+        if (requested.revertedBy.length > 0) {
+          throw new WatchlistError(`Watch event #${validated.eventId} has already been undone.`);
+        }
+        if (!latestActive || latestActive.id !== requested.id) {
+          throw new WatchlistError(
+            `Only the most recent active progress event (#${latestActive?.id}) can be undone first.`,
+          );
+        }
+      }
+
+      if (!latestActive) {
+        throw new WatchlistError(`There are no progress updates left to undo for '${existing.title}'.`);
+      }
+
+      const now = new Date();
+      const defaultNote = `Undid event #${latestActive.id} (${FROM_DB_EVENT_TYPE[latestActive.eventType]} S${latestActive.season}E${latestActive.episode} -> S${latestActive.previousSeason}E${latestActive.previousEpisode})`;
+      const undoEvent = await tx.watchEvent.create({
+        data: {
+          ownerId: this.ownerId,
+          showId: existing.id,
+          eventType: DbWatchEventType.UNDO,
+          season: latestActive.previousSeason,
+          episode: latestActive.previousEpisode,
+          status: latestActive.previousStatus,
+          previousSeason: existing.season,
+          previousEpisode: existing.episode,
+          previousStatus: existing.status,
+          revertedEventId: latestActive.id,
+          idempotencyKey: validated.idempotencyKey ?? null,
+          note: validated.note ?? defaultNote,
+          loggedAt: now,
+        },
+      });
+
+      const restoredShow = await tx.show.update({
+        where: { id: existing.id, ownerId: this.ownerId },
+        data: {
+          season: latestActive.previousSeason,
+          episode: latestActive.previousEpisode,
+          status: latestActive.previousStatus,
+          lastUpdated: now,
+        },
+      });
+
+      return {
+        show: toShow(restoredShow),
+        undone_event: toWatchEvent(latestActive, restoredShow.title, true),
+        undo_event: toWatchEvent(undoEvent, restoredShow.title, false),
+        deduplicated: false,
+      };
+    }, validated.idempotencyKey !== undefined);
+  }
+
   async delete(selector: ShowSelector): Promise<Show> {
-    const existing = await this.findEntry(selector);
+    const existing = await this.findEntry(this.db.prisma, selector);
     try {
       const deleted = await this.db.prisma.show.delete({
         where: { id: existing.id, ownerId: this.ownerId },
@@ -427,7 +758,7 @@ class ScopedPrismaWatchlist implements WatchlistStore {
     await this.db.close();
   }
 
-  private async findEntry(selector: ShowSelector): Promise<PrismaShow> {
+  private async findEntry(client: PrismaExecutor, selector: ShowSelector): Promise<PrismaShow> {
     const hasEntryId = selector.entry_id !== undefined;
     const hasTitle = selector.title !== undefined;
     const hasProvider = selector.provider !== undefined;
@@ -443,7 +774,7 @@ class ScopedPrismaWatchlist implements WatchlistStore {
     }
 
     if (hasEntryId) {
-      const found = await this.db.prisma.show.findFirst({
+      const found = await client.show.findFirst({
         where: { id: selector.entry_id, ownerId: this.ownerId },
       });
       if (!found) throw new WatchlistError(`Watchlist entry ${selector.entry_id} was not found.`);
@@ -453,7 +784,7 @@ class ScopedPrismaWatchlist implements WatchlistStore {
     if (hasProvider && hasProviderId) {
       const provider = validateProvider(selector.provider);
       const providerId = validateProviderId(selector.provider_id);
-      const found = await this.db.prisma.show.findFirst({
+      const found = await client.show.findFirst({
         where: { ownerId: this.ownerId, provider, providerId },
       });
       if (!found) throw new WatchlistError(`No watchlist entry found for ${provider}:${providerId}.`);
@@ -467,7 +798,7 @@ class ScopedPrismaWatchlist implements WatchlistStore {
     const normalizedType = selector.show_type?.trim().toLowerCase() || undefined;
     const releaseYear = selector.release_year !== undefined ? validateReleaseYear(selector.release_year) : undefined;
 
-    const matches = await this.db.prisma.show.findMany({
+    const matches = await client.show.findMany({
       where: {
         ownerId: this.ownerId,
         titleKey: key,

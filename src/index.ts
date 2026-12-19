@@ -2,6 +2,7 @@ import "dotenv/config";
 import { readFileSync } from "node:fs";
 import { z } from "zod";
 import { Authenticator } from "./auth.js";
+import { TmdbCatalogProvider } from "./catalog.js";
 import { isLoopbackHost, loadConfig } from "./config.js";
 import { createHttpServer } from "./http.js";
 import { createMcpServer } from "./server.js";
@@ -11,6 +12,15 @@ const config = loadConfig();
 const categories = JSON.parse(readFileSync(new URL("../../categories.json", import.meta.url), "utf8"));
 const taxonomy = z.record(z.string(), z.array(z.string())).parse(categories);
 
+const catalog = config.tmdbReadAccessToken || config.tmdbApiKey
+  ? new TmdbCatalogProvider({
+      readAccessToken: config.tmdbReadAccessToken,
+      apiKey: config.tmdbApiKey,
+      baseUrl: config.tmdbBaseUrl,
+      taxonomy,
+    })
+  : undefined;
+
 const watchlist = PrismaWatchlist.connect(config.databaseUrl);
 const authenticator = new Authenticator({
   mode: config.authMode,
@@ -19,7 +29,10 @@ const authenticator = new Authenticator({
 });
 
 const http = createHttpServer(
-  (identity) => createMcpServer(watchlist.forOwner(identity.ownerId), taxonomy, { authMode: identity.authMode }),
+  (identity) => createMcpServer(watchlist.forOwner(identity.ownerId), taxonomy, {
+    authMode: identity.authMode,
+    catalog,
+  }),
   {
     authenticator,
     allowedOrigins: config.allowedOrigins,
@@ -35,6 +48,7 @@ http.listen(config.port, config.host, () => {
       url: `http://${config.host}:${config.port}/mcp`,
       auth_mode: config.authMode,
       owner_count: config.authMode === "token" ? config.apiTokens.size : 1,
+      catalog_providers: catalog ? [catalog.provider] : [],
     }),
   );
 });

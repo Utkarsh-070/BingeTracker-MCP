@@ -8,21 +8,25 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import pg from "pg";
 import { Authenticator, parseApiTokens } from "../src/auth.js";
+import type { CatalogProvider } from "../src/catalog.js";
 import { createHttpServer, host, type HttpServerOptions } from "../src/http.js";
-import { matchSearchResultSchema, showSchema, WatchlistError, watchlistStatsSchema } from "../src/models.js";
+import {
+  catalogSearchResultSchema,
+  matchSearchResultSchema,
+  showSchema,
+  watchEventSchema,
+  WatchlistError,
+  watchlistStatsSchema,
+} from "../src/models.js";
 import { createMcpServer } from "../src/server.js";
 import { PrismaWatchlist } from "../src/watchlist.js";
-
-const taxonomy = {
-  anime: ["shonen", "seinen", "other"],
-  tv_series: ["action_adventure", "sci_fi_fantasy", "other"],
-  movies: ["sci_fi", "other"],
-};
+import { createMockTmdbCatalog, testTaxonomy as taxonomy } from "./helpers.js";
 
 const migrationSqlFiles = [
   "../../prisma/migrations/20261203000000_init/migration.sql",
   "../../prisma/migrations/20261217000000_add_owner_isolation/migration.sql",
   "../../prisma/migrations/20261217010000_media_identity/migration.sql",
+  "../../prisma/migrations/20261219000000_watch_history/migration.sql",
 ].map((relativePath) => readFileSync(new URL(relativePath, import.meta.url), "utf8"));
 
 const dbUrl = process.env.TEST_DATABASE_URL?.trim() || process.env.DATABASE_URL?.trim();
@@ -51,7 +55,10 @@ async function isPostgresAvailable(): Promise<boolean> {
   return probePromise;
 }
 
-async function setupServer(t: TestContext, httpOptions?: HttpServerOptions) {
+async function setupServer(
+  t: TestContext,
+  options?: { http?: HttpServerOptions; catalog?: CatalogProvider },
+) {
   if (!(await isPostgresAvailable()) || !dbUrl) {
     t.skip("PostgreSQL unavailable — configure DATABASE_URL or TEST_DATABASE_URL to run integration tests.");
     return null;
@@ -71,11 +78,15 @@ async function setupServer(t: TestContext, httpOptions?: HttpServerOptions) {
   }
 
   const watchlist = PrismaWatchlist.connect(dbUrl, { schema });
+  const catalog = options?.catalog ?? createMockTmdbCatalog(taxonomy);
   const http = createHttpServer(
-    (identity) => createMcpServer(watchlist.forOwner(identity.ownerId), taxonomy, { authMode: identity.authMode }),
+    (identity) => createMcpServer(watchlist.forOwner(identity.ownerId), taxonomy, {
+      authMode: identity.authMode,
+      catalog,
+    }),
     {
       checkHealth: () => watchlist.ping(),
-      ...httpOptions,
+      ...options?.http,
     },
   );
 
@@ -131,10 +142,11 @@ test("discovers tools, instructions, resources, templates, and prompts over Stre
   const ctx = await connect(t);
   if (!ctx) return;
 
-  assert(ctx.client.getInstructions()?.includes("follow-up question"));
+  assert(ctx.client.getInstructions()?.includes("search_catalog"));
 
   const { tools } = await ctx.client.listTools();
   assert.deepEqual(tools.map(({ name }) => name).sort(), [
+    "add_from_catalog",
     "add_show",
     "delete_show",
     "find_matches",
@@ -142,9 +154,12 @@ test("discovers tools, instructions, resources, templates, and prompts over Stre
     "get_show",
     "my_list",
     "rate_show",
+    "search_catalog",
     "set_status",
+    "undo_progress",
     "update_progress",
     "update_show",
+    "watch_history",
     "watchlist_stats",
     "whoami",
   ]);
@@ -156,8 +171,78 @@ test("discovers tools, instructions, resources, templates, and prompts over Stre
   assert.deepEqual(JSON.parse(categories.text), taxonomy);
   assert.deepEqual(await success(ctx.client, "get_genres", { media_type: "Anime" }), {
     media_type: "anime",
-    genres: ["shonen", "seinen", "other"],
+    genres: ["shonen", "seinen", "movie_adaptation", "other"],
   });
+});
+
+test("supports catalog search and selection into Postgres alongside manual entry", async (t) => {
+  const ctx = await connect(t);
+  if (!ctx) return;
+
+  const catalogRes = catalogSearchResultSchema.parse(
+    await success(ctx.client, "search_catalog", { query: "One Piece" }),
+  );
+  assert.equal(catalogRes.candidates.length, 2);
+
+  const added = await success(ctx.client, "add_from_catalog", {
+    provider: "tmdb",
+    provider_id: "tv:37854",
+    status: "Watching",
+  });
+  const show = showSchema.parse(added.show);
+  assert.equal(show.provider, "tmdb");
+  assert.equal(show.provider_id, "tv:37854");
+  assert.equal(show.release_year, 1999);
+  assert.equal(show.type, "anime");
+
+  await rejectTool(ctx.client, "add_from_catalog", { provider: "tmdb", provider_id: "tv:37854" });
+
+  const afterAdd = catalogSearchResultSchema.parse(
+    await success(ctx.client, "search_catalog", { query: "One Piece" }),
+  );
+  assert.equal(afterAdd.candidates[0].already_in_watchlist, true);
+  assert.equal(afterAdd.candidates[0].existing_entry_id, show.id);
+});
+
+test("records watch history, deduplicates concurrent retries, and undoes progress in Postgres", async (t) => {
+  const ctx = await connect(t);
+  if (!ctx) return;
+
+  const { id } = await success(ctx.client, "add_show", {
+    title: "Frieren",
+    show_type: "anime",
+    genre: "seinen",
+    release_year: 2023,
+    status: "Plan to Watch",
+  });
+
+  await success(ctx.client, "update_progress", {
+    entry_id: id,
+    season: 1,
+    episode: 6,
+    status: "Watching",
+    idempotency_key: "pg-ep6",
+  });
+
+  const concurrent = await Promise.all([
+    success(ctx.client, "update_progress", { entry_id: id, season: 1, episode: 7, idempotency_key: "pg-ep7" }),
+    success(ctx.client, "update_progress", { entry_id: id, season: 1, episode: 7, idempotency_key: "pg-ep7" }),
+  ]);
+  assert.equal(concurrent.filter((res) => res.deduplicated === true).length, 1);
+  assert.equal(watchEventSchema.parse(concurrent[0].event).id, watchEventSchema.parse(concurrent[1].event).id);
+
+  const repeatImplicit = await success(ctx.client, "update_progress", { entry_id: id, season: 1, episode: 7 });
+  assert.equal(repeatImplicit.deduplicated, true);
+
+  const undo = await success(ctx.client, "undo_progress", { entry_id: id });
+  assert.equal(showSchema.parse(undo.show).episode, 6);
+  assert.equal(watchEventSchema.parse(undo.undo_event).event_type, "undo");
+
+  const hist = await success(ctx.client, "watch_history", { entry_id: id });
+  assert.equal(hist.total, 3);
+  const events = watchEventSchema.array().parse(hist.items);
+  assert.equal(events[0].event_type, "undo");
+  assert.equal(events[1].undone, true);
 });
 
 test("preserves title formatting, literal substring search, and pagination in Postgres", async (t) => {
@@ -204,7 +289,7 @@ test("prevents duplicate normalized titles under concurrent Postgres inserts whi
     genre: "action_adventure",
     release_year: 2023,
     provider: "tmdb",
-    provider_id: "111110",
+    provider_id: "tv:111110",
   });
   assert(liveAction.id);
 
@@ -218,7 +303,7 @@ test("prevents duplicate normalized titles under concurrent Postgres inserts whi
   const updated = showSchema.parse(
     await success(ctx.client, "update_progress", {
       provider: "tmdb",
-      provider_id: "111110",
+      provider_id: "tv:111110",
       season: 1,
       episode: 8,
     }),
@@ -244,14 +329,9 @@ test("rejects invalid progress and statuses at MCP and repository layers while k
   await rejectTool(ctx.client, "set_status", { title: "Dune", status: "banana" });
 
   const direct = ctx.watchlist.forOwner("local");
-  await assert.rejects(
-    () => direct.update({ title: "Dune" }, { episode: -4 }),
-    WatchlistError,
-  );
-  await assert.rejects(
-    () => direct.update({ title: "Dune" }, { status: "banana" as never }),
-    WatchlistError,
-  );
+  await assert.rejects(() => direct.update({ title: "Dune" }, { episode: -4 }), WatchlistError);
+  await assert.rejects(() => direct.update({ title: "Dune" }, { status: "banana" as never }), WatchlistError);
+  await assert.rejects(() => direct.logProgress({ title: "Dune" }, { season: 1, episode: -2 }), WatchlistError);
 
   assert.deepEqual(await success(ctx.client, "my_list"), before);
 });
@@ -259,7 +339,9 @@ test("rejects invalid progress and statuses at MCP and repository layers while k
 test("enforces authenticated per-user isolation in PostgreSQL token mode", async (t) => {
   const tokens = parseApiTokens("alice:alice-secret-token-1234,bob:bob-secret-token-56789");
   const server = await setupServer(t, {
-    authenticator: new Authenticator({ mode: "token", defaultOwnerId: "local", apiTokens: tokens }),
+    http: {
+      authenticator: new Authenticator({ mode: "token", defaultOwnerId: "local", apiTokens: tokens }),
+    },
   });
   if (!server) return;
 
@@ -283,8 +365,10 @@ test("enforces authenticated per-user isolation in PostgreSQL token mode", async
     release_year: 2013,
     status: "Watching",
     season: 3,
-    episode: 10,
+    episode: 9,
   });
+  await success(alice, "update_progress", { entry_id: aliceShow.id, season: 3, episode: 10 });
+
   const bobShow = await success(bob, "add_show", {
     title: "Attack on Titan",
     show_type: "anime",
@@ -295,7 +379,10 @@ test("enforces authenticated per-user isolation in PostgreSQL token mode", async
   assert.notEqual(aliceShow.id, bobShow.id);
 
   await rejectTool(bob, "get_show", { entry_id: aliceShow.id });
+  await rejectTool(bob, "undo_progress", { entry_id: aliceShow.id });
+  await rejectTool(bob, "watch_history", { entry_id: aliceShow.id });
   await rejectTool(bob, "delete_show", { entry_id: aliceShow.id });
+  assert.equal((await success(bob, "watch_history")).total, 0);
 
   const aliceStats = watchlistStatsSchema.parse(await success(alice, "watchlist_stats"));
   const bobStats = watchlistStatsSchema.parse(await success(bob, "watchlist_stats"));
@@ -346,6 +433,10 @@ test("handles full CRUD, stats, resources, and prompts against Postgres", async 
   const showResource = await ctx.client.readResource({ uri: `binge://shows/${id}` });
   assert("text" in showResource.contents[0]);
   assert.equal(showSchema.parse(JSON.parse(showResource.contents[0].text)).id, id);
+
+  const historyResource = await ctx.client.readResource({ uri: "binge://history" });
+  assert("text" in historyResource.contents[0]);
+  assert.equal(JSON.parse(historyResource.contents[0].text).total, 1);
 
   const prompt = await ctx.client.getPrompt({ name: "watchlist_review", arguments: {} });
   assert.equal(prompt.messages.length, 1);

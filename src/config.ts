@@ -28,6 +28,21 @@ function parseAllowedOrigins(raw: string | undefined): string[] {
   return origins;
 }
 
+function parseOptionalHttpUrl(raw: string | undefined, name: string): string | undefined {
+  const value = raw?.trim();
+  if (!value) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(`${name} must be a valid http:// or https:// URL.`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`${name} must use http:// or https://.`);
+  }
+  return value.replace(/\/+$/u, "");
+}
+
 export const configSchema = z.object({
   host: z.string().trim().min(1, "HOST cannot be blank.").default("127.0.0.1"),
   port: z.coerce
@@ -58,6 +73,9 @@ export type AppConfig = {
   defaultOwnerId: string;
   apiTokens: Map<string, string>;
   allowedOrigins: string[];
+  tmdbReadAccessToken?: string;
+  tmdbApiKey?: string;
+  tmdbBaseUrl?: string;
 };
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
@@ -81,9 +99,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
 
   let apiTokens: Map<string, string>;
   let allowedOrigins: string[];
+  let tmdbBaseUrl: string | undefined;
   try {
     apiTokens = parseApiTokens(env.API_TOKENS ?? "");
     allowedOrigins = parseAllowedOrigins(env.ALLOWED_ORIGINS);
+    tmdbBaseUrl = parseOptionalHttpUrl(env.TMDB_BASE_URL, "TMDB_BASE_URL");
   } catch (error) {
     throw new Error(`Invalid configuration: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -104,5 +124,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     ...parsed.data,
     apiTokens,
     allowedOrigins,
+    tmdbReadAccessToken: env.TMDB_READ_ACCESS_TOKEN?.trim() || undefined,
+    tmdbApiKey: env.TMDB_API_KEY?.trim() || undefined,
+    tmdbBaseUrl,
   };
 }

@@ -10,6 +10,19 @@ export const VALID_STATUSES = [
   "Dropped",
 ] as const;
 
+export const WATCH_LOG_TYPES = [
+  "first_watch",
+  "rewatch",
+  "correction",
+] as const;
+
+export const WATCH_EVENT_TYPES = [
+  "first_watch",
+  "rewatch",
+  "correction",
+  "undo",
+] as const;
+
 export const MAX_SEASON = 10_000;
 export const MAX_EPISODE = 100_000;
 export const MIN_RELEASE_YEAR = 1888;
@@ -19,6 +32,16 @@ export const statusSchema = z.enum(VALID_STATUSES, {
   error: `Invalid status. Use one of: ${VALID_STATUSES.join(", ")}.`,
 });
 export type Status = z.infer<typeof statusSchema>;
+
+export const watchLogTypeSchema = z.enum(WATCH_LOG_TYPES, {
+  error: `Invalid watch_type. Use one of: ${WATCH_LOG_TYPES.join(", ")}.`,
+});
+export type WatchLogType = z.infer<typeof watchLogTypeSchema>;
+
+export const watchEventTypeSchema = z.enum(WATCH_EVENT_TYPES, {
+  error: `Invalid event_type. Use one of: ${WATCH_EVENT_TYPES.join(", ")}.`,
+});
+export type WatchEventType = z.infer<typeof watchEventTypeSchema>;
 
 export const seasonSchema = z
   .number({ error: "Season must be a number." })
@@ -59,6 +82,17 @@ export const providerIdSchema = z
   .min(1, "Provider ID cannot be blank.")
   .max(128, "Provider ID cannot exceed 128 characters.");
 
+export const idempotencyKeySchema = z
+  .string({ error: "Idempotency key must be a string." })
+  .trim()
+  .min(1, "Idempotency key cannot be blank.")
+  .max(128, "Idempotency key cannot exceed 128 characters.");
+
+export const eventNoteSchema = z
+  .string({ error: "Note must be a string." })
+  .trim()
+  .max(500, "Note cannot exceed 500 characters.");
+
 export const ownerIdSchema = z
   .string({ error: "Owner ID is required." })
   .trim()
@@ -93,6 +127,61 @@ export const showSchema = z.object({
 });
 
 export type Show = z.infer<typeof showSchema>;
+
+export const watchEventSchema = z.object({
+  id: z.number().int(),
+  show_id: z.number().int(),
+  show_title: z.string(),
+  event_type: watchEventTypeSchema,
+  season: seasonSchema,
+  episode: episodeSchema,
+  status: statusSchema,
+  previous_season: seasonSchema,
+  previous_episode: episodeSchema,
+  previous_status: statusSchema,
+  reverted_event_id: z.number().int().nullable(),
+  undone: z.boolean(),
+  note: z.string().nullable(),
+  logged_at: z.string(),
+});
+
+export type WatchEvent = z.infer<typeof watchEventSchema>;
+
+export const catalogFormatSchema = z.enum(["movie", "tv"]);
+export type CatalogFormat = z.infer<typeof catalogFormatSchema>;
+
+export const catalogCandidateSchema = z.object({
+  provider: z.string(),
+  provider_id: z.string(),
+  title: z.string(),
+  original_title: z.string().nullable(),
+  release_year: releaseYearSchema.nullable(),
+  format: catalogFormatSchema,
+  suggested_media_type: z.string(),
+  suggested_genre: z.string(),
+  overview: z.string().nullable(),
+  original_language: z.string().nullable(),
+  origin_country: z.array(z.string()),
+});
+
+export type CatalogCandidate = z.infer<typeof catalogCandidateSchema>;
+
+export const catalogCandidateWithStatusSchema = catalogCandidateSchema.extend({
+  already_in_watchlist: z.boolean(),
+  existing_entry_id: z.number().int().nullable(),
+});
+
+export type CatalogCandidateWithStatus = z.infer<typeof catalogCandidateWithStatusSchema>;
+
+export const catalogSearchResultSchema = z.object({
+  provider: z.string(),
+  query: z.string(),
+  candidates: z.array(catalogCandidateWithStatusSchema),
+  needs_confirmation: z.boolean(),
+  follow_up_question: z.string().nullable(),
+});
+
+export type CatalogSearchResult = z.infer<typeof catalogSearchResultSchema>;
 
 export const matchSearchResultSchema = z.object({
   exact_matches: z.array(showSchema),
@@ -187,11 +276,58 @@ export type UpdateShowChanges = {
   notes?: string | null;
 };
 
+export type LogProgressInput = {
+  season: number;
+  episode: number;
+  status?: Status;
+  watchType?: WatchLogType;
+  loggedAt?: string;
+  note?: string | null;
+  idempotencyKey?: string;
+};
+
+export type LogProgressResult = {
+  show: Show;
+  event: WatchEvent;
+  deduplicated: boolean;
+};
+
+export type HistoryFilters = {
+  selector?: ShowSelector;
+  event_type?: WatchEventType;
+  limit?: number;
+  offset?: number;
+};
+
+export type WatchHistoryResult = {
+  items: WatchEvent[];
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+};
+
+export type UndoProgressInput = {
+  eventId?: number;
+  note?: string | null;
+  idempotencyKey?: string;
+};
+
+export type UndoProgressResult = {
+  show: Show;
+  undone_event: WatchEvent;
+  undo_event: WatchEvent;
+  deduplicated: boolean;
+};
+
 export interface WatchlistStore {
   readonly ownerId: string;
   add(input: AddShowInput): Promise<Show>;
   get(selector: ShowSelector): Promise<Show>;
   update(selector: ShowSelector, changes: UpdateShowChanges): Promise<Show>;
+  logProgress(selector: ShowSelector, input: LogProgressInput): Promise<LogProgressResult>;
+  history(filters?: HistoryFilters): Promise<WatchHistoryResult>;
+  undoProgress(selector: ShowSelector, input?: UndoProgressInput): Promise<UndoProgressResult>;
   delete(selector: ShowSelector): Promise<Show>;
   list(filters?: ShowFilters): Promise<ShowListResult>;
   findMatches(query: MatchQuery): Promise<MatchSearchResult>;
@@ -214,6 +350,47 @@ export function titleKey(title: string): string {
   return cleanTitle(title.normalize("NFKC")).toLowerCase();
 }
 
+export function inferWatchLogType(
+  existingSeason: number,
+  existingEpisode: number,
+  nextSeason: number,
+  nextEpisode: number,
+): WatchLogType {
+  if (nextSeason < existingSeason || (nextSeason === existingSeason && nextEpisode < existingEpisode)) {
+    return "correction";
+  }
+  return "first_watch";
+}
+
+export function parseLoggedAt(raw: string): Date {
+  const trimmed = raw.trim();
+  const dateOnlyMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (dateOnlyMatch) {
+    const year = Number(dateOnlyMatch[1]);
+    const month = Number(dateOnlyMatch[2]);
+    const day = Number(dateOnlyMatch[3]);
+    const date = new Date(Date.UTC(year, month - 1, day));
+    if (
+      date.getUTCFullYear() !== year ||
+      date.getUTCMonth() !== month - 1 ||
+      date.getUTCDate() !== day
+    ) {
+      throw new WatchlistError(`Invalid logged_at date '${raw}'. Use YYYY-MM-DD or an ISO-8601 timestamp.`);
+    }
+    return date;
+  }
+
+  const isoDateTime = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2})$/.test(trimmed);
+  if (!isoDateTime) {
+    throw new WatchlistError(`Invalid logged_at value '${raw}'. Use YYYY-MM-DD or an ISO-8601 timestamp (e.g. 2026-12-19T20:00:00Z).`);
+  }
+  const parsed = new Date(trimmed);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new WatchlistError(`Invalid logged_at timestamp '${raw}'.`);
+  }
+  return parsed;
+}
+
 export function formatCandidateLabel(show: Show): string {
   const details: string[] = [show.type];
   if (show.release_year !== null) details.push(String(show.release_year));
@@ -222,6 +399,30 @@ export function formatCandidateLabel(show: Show): string {
   }
   details.push(`${show.status} S${show.season}E${show.episode}`);
   return `[ID #${show.id}] "${show.title}" (${details.join(", ")})`;
+}
+
+export function formatCatalogCandidateLabel(candidate: CatalogCandidateWithStatus): string {
+  const details: string[] = [
+    candidate.format,
+    candidate.suggested_media_type,
+    ...(candidate.release_year !== null ? [String(candidate.release_year)] : []),
+    `${candidate.provider}:${candidate.provider_id}`,
+  ];
+  if (candidate.already_in_watchlist && candidate.existing_entry_id !== null) {
+    details.push(`already saved as ID #${candidate.existing_entry_id}`);
+  }
+  return `"${candidate.title}" (${details.join(", ")})`;
+}
+
+export function buildCatalogSelectionQuestion(
+  query: string,
+  candidates: CatalogCandidateWithStatus[],
+): string {
+  if (candidates.length === 0) {
+    return `No catalog matches were found for '${query}'. Ask the user to confirm the title, media type, and optional release year so you can save it manually with add_show.`;
+  }
+  const options = candidates.map((candidate, index) => `${index + 1}. ${formatCatalogCandidateLabel(candidate)}`).join(" | ");
+  return `Catalog matches for '${query}': ${options}. Ask the user which title to save, then call add_from_catalog with its provider and provider_id (or use add_show for manual entry if none match).`;
 }
 
 export function buildDisambiguationQuestion(queryTitle: string, candidates: Show[]): string {
@@ -305,6 +506,22 @@ const validatedUpdateChangesSchema = z.object({
   notes: z.string().trim().max(2000, "Notes cannot exceed 2000 characters.").nullable().optional(),
 });
 
+const validatedLogProgressSchema = z.object({
+  season: seasonSchema,
+  episode: episodeSchema,
+  status: statusSchema.optional(),
+  watchType: watchLogTypeSchema.optional(),
+  loggedAt: z.string().optional(),
+  note: eventNoteSchema.nullable().optional(),
+  idempotencyKey: idempotencyKeySchema.optional(),
+});
+
+const validatedUndoProgressSchema = z.object({
+  eventId: z.number().int().positive("Event ID must be a positive integer.").optional(),
+  note: eventNoteSchema.nullable().optional(),
+  idempotencyKey: idempotencyKeySchema.optional(),
+});
+
 export function validateAddShowInput(input: AddShowInput): AddShowInput {
   const parsed = parseOrThrow(validatedAddInputSchema, input);
   validateProviderPair(parsed.provider, parsed.providerId);
@@ -319,8 +536,49 @@ export function validateUpdateShowChanges(changes: UpdateShowChanges): UpdateSho
   return parsed;
 }
 
+export function validateLogProgressInput(input: LogProgressInput): {
+  season: number;
+  episode: number;
+  status?: Status;
+  watchType?: WatchLogType;
+  loggedAt?: Date;
+  note: string | null;
+  idempotencyKey?: string;
+} {
+  const parsed = parseOrThrow(validatedLogProgressSchema, input);
+  const loggedAt = parsed.loggedAt !== undefined ? parseLoggedAt(parsed.loggedAt) : undefined;
+  const note = parsed.note && parsed.note.length > 0 ? parsed.note : null;
+  return {
+    season: parsed.season,
+    episode: parsed.episode,
+    status: parsed.status,
+    watchType: parsed.watchType,
+    loggedAt,
+    note,
+    idempotencyKey: parsed.idempotencyKey,
+  };
+}
+
+export function validateUndoProgressInput(input: UndoProgressInput = {}): {
+  eventId?: number;
+  note: string | null;
+  idempotencyKey?: string;
+} {
+  const parsed = parseOrThrow(validatedUndoProgressSchema, input);
+  const note = parsed.note && parsed.note.length > 0 ? parsed.note : null;
+  return {
+    eventId: parsed.eventId,
+    note,
+    idempotencyKey: parsed.idempotencyKey,
+  };
+}
+
 export function validateStatus(status: unknown): Status {
   return parseOrThrow(statusSchema, status);
+}
+
+export function validateWatchEventType(eventType: unknown): WatchEventType {
+  return parseOrThrow(watchEventTypeSchema, eventType);
 }
 
 export function validateProvider(provider: unknown): string {

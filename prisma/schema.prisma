@@ -15,23 +15,31 @@ enum ShowStatus {
   DROPPED       @map("Dropped")
 }
 
+enum WatchEventType {
+  FIRST_WATCH @map("first_watch")
+  REWATCH     @map("rewatch")
+  CORRECTION  @map("correction")
+  UNDO        @map("undo")
+}
+
 model Show {
-  id          Int        @id @default(autoincrement())
-  ownerId     String     @default("local") @map("owner_id")
+  id          Int          @id @default(autoincrement())
+  ownerId     String       @default("local") @map("owner_id")
   title       String
-  titleKey    String     @map("title_key")
+  titleKey    String       @map("title_key")
   type        String
-  genre       String     @default("other")
-  releaseYear Int?       @map("release_year")
+  genre       String       @default("other")
+  releaseYear Int?         @map("release_year")
   provider    String?
-  providerId  String?    @map("provider_id")
-  status      ShowStatus @default(PLAN_TO_WATCH)
-  season      Int        @default(1)
-  episode     Int        @default(0)
+  providerId  String?      @map("provider_id")
+  status      ShowStatus   @default(PLAN_TO_WATCH)
+  season      Int          @default(1)
+  episode     Int          @default(0)
   rating      Float?
   notes       String?
-  createdAt   DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
-  lastUpdated DateTime   @default(now()) @updatedAt @map("last_updated") @db.Timestamptz(3)
+  createdAt   DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  lastUpdated DateTime     @default(now()) @updatedAt @map("last_updated") @db.Timestamptz(3)
+  watchEvents WatchEvent[]
 
   @@index([ownerId, titleKey])
   @@index([ownerId, status])
@@ -40,4 +48,28 @@ model Show {
   @@index([ownerId, lastUpdated(sort: Desc), id(sort: Desc)])
   @@index([ownerId, rating(sort: Desc)])
   @@map("shows")
+}
+
+model WatchEvent {
+  id              Int            @id @default(autoincrement())
+  ownerId         String         @map("owner_id")
+  showId          Int            @map("show_id")
+  show            Show           @relation(fields: [showId], references: [id], onDelete: Cascade)
+  eventType       WatchEventType @map("event_type")
+  season          Int
+  episode         Int
+  status          ShowStatus
+  previousSeason  Int            @map("previous_season")
+  previousEpisode Int            @map("previous_episode")
+  previousStatus  ShowStatus     @map("previous_status")
+  idempotencyKey  String?        @map("idempotency_key")
+  revertedEventId Int?           @map("reverted_event_id")
+  revertedEvent   WatchEvent?    @relation("UndoEvent", fields: [revertedEventId], references: [id], onDelete: Restrict)
+  revertedBy      WatchEvent[]   @relation("UndoEvent")
+  note            String?
+  loggedAt        DateTime       @default(now()) @map("logged_at") @db.Timestamptz(3)
+
+  @@index([ownerId, showId, loggedAt(sort: Desc), id(sort: Desc)])
+  @@index([ownerId, loggedAt(sort: Desc), id(sort: Desc)])
+  @@map("watch_events")
 }
