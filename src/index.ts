@@ -4,7 +4,7 @@ import { z } from "zod";
 import { Authenticator } from "./auth.js";
 import { TmdbCatalogProvider } from "./catalog.js";
 import { isLoopbackHost, loadConfig } from "./config.js";
-import { createHttpServer } from "./http.js";
+import { createGracefulShutdown, createHttpServer } from "./http.js";
 import { createMcpServer } from "./server.js";
 import { PrismaWatchlist } from "./watchlist.js";
 
@@ -53,15 +53,14 @@ http.listen(config.port, config.host, () => {
   );
 });
 
-let shuttingDown = false;
+const shutdown = createGracefulShutdown({
+  server: http,
+  onClose: () => watchlist.close(),
+});
 
-function shutdown(): void {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  http.close(() => {
-    void watchlist.close().finally(() => process.exit(0));
-  });
-}
-
-process.once("SIGINT", shutdown);
-process.once("SIGTERM", shutdown);
+process.once("SIGINT", () => {
+  void shutdown();
+});
+process.once("SIGTERM", () => {
+  void shutdown();
+});

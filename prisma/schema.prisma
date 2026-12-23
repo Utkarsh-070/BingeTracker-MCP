@@ -1,6 +1,16 @@
+// IMPORTANT: Database CHECK constraints (title non-blank, season/episode ranges,
+// rating range, release_year range, provider/provider_id pairing, owner_id non-blank,
+// and idempotency_key non-blank) are managed in prisma/migrations/*.sql because
+// Prisma Schema Language does not represent SQL CHECK constraints.
+//
+// Always apply schema changes via Prisma Migrate (`npm run prisma:deploy` or
+// `npm run prisma:migrate:create` followed by reviewing the SQL). Avoid
+// `prisma db push`, which will not create those SQL CHECK constraints.
+
 generator client {
-  provider = "prisma-client"
-  output   = "../src/generated/prisma"
+  provider        = "prisma-client"
+  output          = "../src/generated/prisma"
+  previewFeatures = ["partialIndexes"]
 }
 
 datasource db {
@@ -41,6 +51,9 @@ model Show {
   lastUpdated DateTime     @default(now()) @updatedAt @map("last_updated") @db.Timestamptz(3)
   watchEvents WatchEvent[]
 
+  @@unique([ownerId, titleKey, type, releaseYear], map: "shows_owner_media_identity_dated_key", where: { releaseYear: { not: null } })
+  @@unique([ownerId, titleKey, type], map: "shows_owner_media_identity_undated_key", where: { releaseYear: null })
+  @@unique([ownerId, provider, providerId], map: "shows_owner_provider_key", where: { provider: { not: null }, providerId: { not: null } })
   @@index([ownerId, titleKey])
   @@index([ownerId, status])
   @@index([ownerId, type])
@@ -64,12 +77,14 @@ model WatchEvent {
   previousStatus  ShowStatus     @map("previous_status")
   idempotencyKey  String?        @map("idempotency_key")
   revertedEventId Int?           @map("reverted_event_id")
-  revertedEvent   WatchEvent?    @relation("UndoEvent", fields: [revertedEventId], references: [id], onDelete: Restrict)
+  revertedEvent   WatchEvent?    @relation("UndoEvent", fields: [revertedEventId], references: [id], onDelete: Cascade)
   revertedBy      WatchEvent[]   @relation("UndoEvent")
   note            String?
   loggedAt        DateTime       @default(now()) @map("logged_at") @db.Timestamptz(3)
 
-  @@index([ownerId, showId, loggedAt(sort: Desc), id(sort: Desc)])
-  @@index([ownerId, loggedAt(sort: Desc), id(sort: Desc)])
+  @@unique([ownerId, showId, idempotencyKey], map: "watch_events_owner_show_idempotency_key", where: { idempotencyKey: { not: null } })
+  @@unique([ownerId, revertedEventId], map: "watch_events_owner_reverted_event_key", where: { revertedEventId: { not: null } })
+  @@index([ownerId, showId, loggedAt(sort: Desc), id(sort: Desc)], map: "watch_events_owner_show_logged_idx")
+  @@index([ownerId, loggedAt(sort: Desc), id(sort: Desc)], map: "watch_events_owner_logged_idx")
   @@map("watch_events")
 }

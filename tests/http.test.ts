@@ -3,7 +3,15 @@ import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from "node:
 import { Readable } from "node:stream";
 import { test } from "node:test";
 import { Authenticator, parseApiTokens } from "../src/auth.js";
-import { createHttpHandler, type HttpServerOptions } from "../src/http.js";
+import {
+  createGracefulShutdown,
+  createHttpHandler,
+  createHttpServer,
+  DEFAULT_HEADERS_TIMEOUT_MS,
+  DEFAULT_KEEP_ALIVE_TIMEOUT_MS,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  type HttpServerOptions,
+} from "../src/http.js";
 import { createMcpServer } from "../src/server.js";
 import { MemoryMultiUserWatchlist, testTaxonomy as taxonomy } from "./helpers.js";
 
@@ -245,4 +253,174 @@ test("enforces Bearer token auth and per-owner isolation over HTTP MCP JSON-RPC"
   });
   assert.equal(badProgress.status, 200);
   assert.equal((badProgress.json() as { result: { isError?: boolean } }).result.isError, true);
+});
+
+test("handles CORS preflight and response headers for ALLOWED_ORIGINS while rejecting disallowed origins", async () => {
+  const store = new MemoryMultiUserWatchlist();
+  const tokens = parseApiTokens("alice:alice-secret-token-1234");
+  const handler = makeTestHandler(store, {
+    authenticator: new Authenticator({ mode: "token", defaultOwnerId: "local", apiTokens: tokens }),
+    allowRemoteHost: true,
+    allowedOrigins: ["https://client.example.com"],
+  });
+
+  const preflightMcp = await dispatch(handler, {
+    method: "OPTIONS",
+    url: "/mcp",
+    headers: {
+      host: "api.example.com",
+      origin: "https://client.example.com",
+      "access-control-request-method": "POST",
+      "access-control-request-headers": "authorization, content-type",
+    },
+  });
+  assert.equal(preflightMcp.status, 204);
+  assert.equal(preflightMcp.body, "");
+  assert.equal(preflightMcp.headers["access-control-allow-origin"], "https://client.example.com");
+  assert.equal(preflightMcp.headers["access-control-allow-methods"], "POST, OPTIONS");
+  assert(preflightMcp.headers["access-control-allow-headers"].includes("Authorization"));
+  assert(preflightMcp.headers["access-control-allow-headers"].includes("Content-Type"));
+  assert.equal(preflightMcp.headers["access-control-max-age"], "600");
+  assert(preflightMcp.headers.vary.includes("Origin"));
+
+  const preflightHealth = await dispatch(handler, {
+    method: "OPTIONS",
+    url: "/health",
+    headers: {
+      host: "api.example.com",
+      origin: "https://client.example.com",
+      "access-control-request-method": "GET",
+    },
+  });
+  assert.equal(preflightHealth.status, 204);
+  assert.equal(preflightHealth.headers["access-control-allow-origin"], "https://client.example.com");
+  assert.equal(preflightHealth.headers["access-control-allow-methods"], "GET, OPTIONS");
+
+  const forbiddenPreflight = await dispatch(handler, {
+    method: "OPTIONS",
+    url: "/mcp",
+    headers: {
+      host: "api.example.com",
+      origin: "https://untrusted.example.com",
+    },
+  });
+  assert.equal(forbiddenPreflight.status, 403);
+  assert.equal(forbiddenPreflight.headers["access-control-allow-origin"], undefined);
+
+  const nonCorsOptions = await dispatch(handler, {
+    method: "OPTIONS",
+    url: "/mcp",
+    headers: { host: "api.example.com" },
+  });
+  assert.equal(nonCorsOptions.status, 405);
+  assert.equal(nonCorsOptions.headers.allow, "POST");
+
+  const unauthCrossOrigin = await dispatch(handler, {
+    method: "POST",
+    url: "/mcp",
+    headers: {
+      host: "api.example.com",
+      origin: "https://client.example.com",
+    },
+    body: { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
+  });
+  assert.equal(unauthCrossOrigin.status, 401);
+  assert.equal(unauthCrossOrigin.headers["access-control-allow-origin"], "https://client.example.com");
+  assert.equal(unauthCrossOrigin.headers.vary, "Origin");
+
+  const okCrossOrigin = await dispatch(handler, {
+    method: "POST",
+    url: "/mcp",
+    headers: {
+      host: "api.example.com",
+      origin: "https://client.example.com",
+      authorization: "Bearer alice-secret-token-1234",
+    },
+    body: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "whoami", arguments: {} } },
+  });
+  assert.equal(okCrossOrigin.status, 200);
+  assert.equal(okCrossOrigin.headers["access-control-allow-origin"], "https://client.example.com");
+  assert.equal(okCrossOrigin.headers.vary, "Origin");
+});
+
+test("configures HTTP server timeouts and performs clean or forced graceful shutdown", async () => {
+  const store = new MemoryMultiUserWatchlist();
+  const defaultServer = createHttpServer(
+    (identity) => createMcpServer(store.forOwner(identity.ownerId), taxonomy, { authMode: identity.authMode }),
+  );
+  assert.equal(defaultServer.keepAliveTimeout, DEFAULT_KEEP_ALIVE_TIMEOUT_MS);
+  assert.equal(defaultServer.headersTimeout, DEFAULT_HEADERS_TIMEOUT_MS);
+  assert.equal(defaultServer.requestTimeout, DEFAULT_REQUEST_TIMEOUT_MS);
+
+  const customServer = createHttpServer(
+    (identity) => createMcpServer(store.forOwner(identity.ownerId), taxonomy, { authMode: identity.authMode }),
+    { keepAliveTimeoutMs: 1234, headersTimeoutMs: 5678, requestTimeoutMs: 9012 },
+  );
+  assert.equal(customServer.keepAliveTimeout, 1234);
+  assert.equal(customServer.headersTimeout, 5678);
+  assert.equal(customServer.requestTimeout, 9012);
+
+  let idleClosed = 0;
+  let allClosed = 0;
+  let cleanupCalls = 0;
+  const exitCodes: number[] = [];
+
+  const cleanShutdown = createGracefulShutdown({
+    server: {
+      close(cb?: () => void) {
+        queueMicrotask(() => cb?.());
+        return defaultServer;
+      },
+      closeIdleConnections() {
+        idleClosed += 1;
+      },
+      closeAllConnections() {
+        allClosed += 1;
+      },
+    },
+    onClose: async () => {
+      cleanupCalls += 1;
+    },
+    timeoutMs: 1000,
+    onExit: (code) => {
+      exitCodes.push(code);
+    },
+  });
+
+  const [codeA, codeB] = await Promise.all([cleanShutdown(), cleanShutdown()]);
+  assert.equal(codeA, 0);
+  assert.equal(codeB, 0);
+  assert.equal(idleClosed, 1);
+  assert.equal(allClosed, 0);
+  assert.equal(cleanupCalls, 1);
+  assert.deepEqual(exitCodes, [0]);
+
+  let forcedAllClosed = 0;
+  let forcedCleanup = 0;
+  const forcedExitCodes: number[] = [];
+
+  const forcedShutdown = createGracefulShutdown({
+    server: {
+      close() {
+        return defaultServer;
+      },
+      closeIdleConnections() {},
+      closeAllConnections() {
+        forcedAllClosed += 1;
+      },
+    },
+    onClose: async () => {
+      forcedCleanup += 1;
+    },
+    timeoutMs: 25,
+    onExit: (code) => {
+      forcedExitCodes.push(code);
+    },
+  });
+
+  const forcedCode = await forcedShutdown();
+  assert.equal(forcedCode, 1);
+  assert.equal(forcedAllClosed, 1);
+  assert.equal(forcedCleanup, 1);
+  assert.deepEqual(forcedExitCodes, [1]);
 });

@@ -11,6 +11,7 @@ import {
   AmbiguousMatchError,
   buildDisambiguationQuestion,
   buildSimilarConfirmationQuestion,
+  computeWatchlistStats,
   inferWatchLogType,
   titleKey,
   validateAddShowInput,
@@ -116,10 +117,6 @@ function toWatchEvent(row: PrismaWatchEvent, showTitle: string, undone: boolean)
     note: row.note,
     logged_at: row.loggedAt.toISOString(),
   };
-}
-
-function readGroupCount(count: true | { _all?: number } | undefined): number {
-  return typeof count === "object" && count !== null ? (count._all ?? 0) : 0;
 }
 
 function hasPrismaCode(error: unknown, code: string): boolean {
@@ -623,6 +620,29 @@ class ScopedPrismaWatchlist implements WatchlistStore {
     };
   }
 
+  async findByProviderIds(provider: string, providerIds: string[]): Promise<Map<string, number>> {
+    const uniqueIds = [...new Set(providerIds.map((id) => id.trim()).filter((id) => id.length > 0))];
+    if (uniqueIds.length === 0) return new Map();
+
+    const normalizedProvider = validateProvider(provider);
+    const rows = await this.db.prisma.show.findMany({
+      where: {
+        ownerId: this.ownerId,
+        provider: normalizedProvider,
+        providerId: { in: uniqueIds },
+      },
+      select: { id: true, providerId: true },
+    });
+
+    const matches = new Map<string, number>();
+    for (const row of rows) {
+      if (row.providerId !== null) {
+        matches.set(row.providerId, row.id);
+      }
+    }
+    return matches;
+  }
+
   async findMatches(query: MatchQuery): Promise<MatchSearchResult> {
     const key = titleKey(query.title);
     if (!key) {
@@ -690,59 +710,57 @@ class ScopedPrismaWatchlist implements WatchlistStore {
 
   async stats(): Promise<WatchlistStats> {
     const ownerWhere: Prisma.ShowWhereInput = { ownerId: this.ownerId };
-    const [agg, ratedCount, statusGroups, typeGroups, genreGroups] = await this.db.prisma.$transaction([
-      this.db.prisma.show.aggregate({
+    const [shows, events] = await this.db.prisma.$transaction([
+      this.db.prisma.show.findMany({
         where: ownerWhere,
-        _count: { _all: true },
-        _avg: { rating: true },
-        _sum: { episode: true },
+        select: {
+          id: true,
+          title: true,
+          type: true,
+          genre: true,
+          status: true,
+          season: true,
+          episode: true,
+          rating: true,
+        },
+        orderBy: { id: "asc" },
       }),
-      this.db.prisma.show.count({ where: { ownerId: this.ownerId, rating: { not: null } } }),
-      this.db.prisma.show.groupBy({
-        by: ["status"],
-        where: ownerWhere,
-        _count: { _all: true },
-        orderBy: { status: "asc" },
-      }),
-      this.db.prisma.show.groupBy({
-        by: ["type"],
-        where: ownerWhere,
-        _count: { _all: true },
-        orderBy: { type: "asc" },
-      }),
-      this.db.prisma.show.groupBy({
-        by: ["genre"],
-        where: ownerWhere,
-        _count: { _all: true },
-        orderBy: [{ _count: { genre: "desc" } }, { genre: "asc" }],
-        take: 10,
+      this.db.prisma.watchEvent.findMany({
+        where: { ownerId: this.ownerId },
+        select: {
+          id: true,
+          showId: true,
+          eventType: true,
+          previousSeason: true,
+          previousEpisode: true,
+          loggedAt: true,
+          revertedBy: { select: { id: true } },
+        },
+        orderBy: { id: "asc" },
       }),
     ]);
 
-    const byStatus: Record<string, number> = {};
-    for (const group of statusGroups) {
-      byStatus[FROM_DB_STATUS[group.status]] = readGroupCount(group._count);
-    }
-
-    const byMediaType: Record<string, number> = {};
-    for (const group of typeGroups) {
-      byMediaType[group.type] = readGroupCount(group._count);
-    }
-
-    const topGenres = genreGroups.map((group) => ({
-      genre: group.genre,
-      count: readGroupCount(group._count),
-    }));
-
-    return {
-      total_shows: agg._count._all,
-      rated_shows: ratedCount,
-      average_rating: agg._avg.rating === null ? null : Math.round(agg._avg.rating * 100) / 100,
-      total_episodes_watched: agg._sum.episode ?? 0,
-      by_status: byStatus,
-      by_media_type: byMediaType,
-      top_genres: topGenres,
-    };
+    return computeWatchlistStats(
+      shows.map((row) => ({
+        id: row.id,
+        title: row.title,
+        type: row.type,
+        genre: row.genre,
+        status: FROM_DB_STATUS[row.status],
+        season: row.season,
+        episode: row.episode,
+        rating: row.rating,
+      })),
+      events.map((event) => ({
+        id: event.id,
+        showId: event.showId,
+        eventType: FROM_DB_EVENT_TYPE[event.eventType],
+        previousSeason: event.previousSeason,
+        previousEpisode: event.previousEpisode,
+        loggedAt: event.loggedAt,
+        undone: event.revertedBy.length > 0,
+      })),
+    );
   }
 
   async ping(): Promise<boolean> {

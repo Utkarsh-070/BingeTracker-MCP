@@ -2,7 +2,7 @@ import "dotenv/config";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { test, type TestContext } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -22,12 +22,12 @@ import { createMcpServer } from "../src/server.js";
 import { PrismaWatchlist } from "../src/watchlist.js";
 import { createMockTmdbCatalog, testTaxonomy as taxonomy } from "./helpers.js";
 
-const migrationSqlFiles = [
-  "../../prisma/migrations/20261203000000_init/migration.sql",
-  "../../prisma/migrations/20261217000000_add_owner_isolation/migration.sql",
-  "../../prisma/migrations/20261217010000_media_identity/migration.sql",
-  "../../prisma/migrations/20261219000000_watch_history/migration.sql",
-].map((relativePath) => readFileSync(new URL(relativePath, import.meta.url), "utf8"));
+const migrationsDir = new URL("../../prisma/migrations/", import.meta.url);
+const migrationSqlFiles = readdirSync(migrationsDir, { withFileTypes: true })
+  .filter((entry) => entry.isDirectory())
+  .map((entry) => entry.name)
+  .sort()
+  .map((dirName) => readFileSync(new URL(`${dirName}/migration.sql`, migrationsDir), "utf8"));
 
 const dbUrl = process.env.TEST_DATABASE_URL?.trim() || process.env.DATABASE_URL?.trim();
 
@@ -91,7 +91,10 @@ async function setupServer(
   );
 
   t.after(async () => {
-    await new Promise<void>((resolve) => http.close(() => resolve()));
+    await new Promise<void>((resolve) => {
+      http.close(() => resolve());
+      http.closeIdleConnections();
+    });
     await watchlist.close();
     await adminPool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
     await adminPool.end();
@@ -202,6 +205,26 @@ test("supports catalog search and selection into Postgres alongside manual entry
   );
   assert.equal(afterAdd.candidates[0].already_in_watchlist, true);
   assert.equal(afterAdd.candidates[0].existing_entry_id, show.id);
+
+  const localStore = ctx.watchlist.forOwner("local");
+  for (let i = 1; i <= 205; i += 1) {
+    await localStore.add({
+      title: `PG TMDB Filler ${i}`,
+      mediaType: "movies",
+      genre: "other",
+      status: "Plan to Watch",
+      releaseYear: 2020,
+      provider: "tmdb",
+      providerId: `movie:${800000 + i}`,
+    });
+  }
+
+  const afterMany = catalogSearchResultSchema.parse(
+    await success(ctx.client, "search_catalog", { query: "One Piece" }),
+  );
+  assert.equal(afterMany.candidates[0].already_in_watchlist, true);
+  assert.equal(afterMany.candidates[0].existing_entry_id, show.id);
+  assert.equal(afterMany.candidates[1].already_in_watchlist, false);
 });
 
 test("records watch history, deduplicates concurrent retries, and undoes progress in Postgres", async (t) => {
@@ -243,6 +266,23 @@ test("records watch history, deduplicates concurrent retries, and undoes progres
   const events = watchEventSchema.array().parse(hist.items);
   assert.equal(events[0].event_type, "undo");
   assert.equal(events[1].undone, true);
+
+  await success(ctx.client, "update_progress", {
+    entry_id: id,
+    season: 2,
+    episode: 1,
+    watch_type: "first_watch",
+  });
+  const stats = watchlistStatsSchema.parse(await success(ctx.client, "watchlist_stats"));
+  assert.equal(stats.logged_episodes_watched, 2);
+  assert.equal(stats.episodes_watched_this_week, 2);
+  assert.equal(stats.total_episodes_watched, 2);
+
+  await success(ctx.client, "undo_progress", { entry_id: id });
+  const deleted = await success(ctx.client, "delete_show", { entry_id: id });
+  assert.equal(deleted.status, "Deleted");
+  await rejectTool(ctx.client, "get_show", { entry_id: id });
+  assert.equal((await success(ctx.client, "watch_history")).total, 0);
 });
 
 test("preserves title formatting, literal substring search, and pagination in Postgres", async (t) => {
@@ -386,6 +426,8 @@ test("enforces authenticated per-user isolation in PostgreSQL token mode", async
 
   const aliceStats = watchlistStatsSchema.parse(await success(alice, "watchlist_stats"));
   const bobStats = watchlistStatsSchema.parse(await success(bob, "watchlist_stats"));
+  assert.equal(aliceStats.pre_history_episodes, 9);
+  assert.equal(aliceStats.logged_episodes_watched, 1);
   assert.equal(aliceStats.total_episodes_watched, 10);
   assert.equal(bobStats.total_episodes_watched, 0);
 });
@@ -428,7 +470,11 @@ test("handles full CRUD, stats, resources, and prompts against Postgres", async 
   assert.equal(stats.total_shows, 1);
   assert.equal(stats.rated_shows, 1);
   assert.equal(stats.average_rating, 0);
+  assert.equal(stats.corrections_logged, 1);
+  assert.equal(stats.logged_episodes_watched, 0);
+  assert.equal(stats.pre_history_episodes, 3);
   assert.equal(stats.total_episodes_watched, 3);
+  assert.equal(stats.undated_progress.length, 1);
 
   const showResource = await ctx.client.readResource({ uri: `binge://shows/${id}` });
   assert("text" in showResource.contents[0]);
@@ -446,16 +492,32 @@ test("handles full CRUD, stats, resources, and prompts against Postgres", async 
   await rejectTool(ctx.client, "get_show", { entry_id: id });
 });
 
-test("restricts HTTP to local MCP endpoint and exposes GET /health", async (t) => {
-  const ctx = await connect(t);
-  if (!ctx) return;
+test("restricts HTTP to local MCP endpoint, handles CORS preflight, and exposes GET /health", async (t) => {
+  const server = await setupServer(t, {
+    http: {
+      allowedOrigins: ["https://allowed-client.example.com"],
+    },
+  });
+  if (!server) return;
 
-  assert.equal((await fetch(ctx.url, { headers: { Origin: "https://example.com" } })).status, 403);
-  assert.equal((await fetch(new URL("/elsewhere", ctx.url))).status, 404);
-  assert.equal((await fetch(ctx.url)).status, 405);
+  assert.equal((await fetch(server.url, { headers: { Origin: "https://example.com" } })).status, 403);
+  assert.equal((await fetch(new URL("/elsewhere", server.url))).status, 404);
+  assert.equal((await fetch(server.url)).status, 405);
 
-  const healthRes = await fetch(new URL("/health", ctx.url));
+  const preflight = await fetch(server.url, {
+    method: "OPTIONS",
+    headers: {
+      Origin: "https://allowed-client.example.com",
+      "Access-Control-Request-Method": "POST",
+      "Access-Control-Request-Headers": "Authorization, Content-Type",
+    },
+  });
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get("access-control-allow-origin"), "https://allowed-client.example.com");
+  assert.equal(preflight.headers.get("access-control-allow-methods"), "POST, OPTIONS");
+
+  const healthRes = await fetch(new URL("/health", server.url));
   assert.equal(healthRes.status, 200);
   assert.deepEqual(await healthRes.json(), { status: "ok", database: "connected" });
-  assert.equal((await fetch(new URL("/health", ctx.url), { method: "POST" })).status, 405);
+  assert.equal((await fetch(new URL("/health", server.url), { method: "POST" })).status, 405);
 });

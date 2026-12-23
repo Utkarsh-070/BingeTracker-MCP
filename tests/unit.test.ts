@@ -217,12 +217,226 @@ test("preserves exact title capitalization, rejects blanks, and validates dates,
   assert.throws(() => validateUpdateShowChanges({ episode: MAX_EPISODE + 1 }), WatchlistError);
   assert.throws(() => validateUpdateShowChanges({ status: "banana" as never }), WatchlistError);
   assert.throws(() => validateUpdateShowChanges({ rating: Number.NaN }), WatchlistError);
+  assert.throws(() => validateUpdateShowChanges({ provider: null }), WatchlistError);
+  assert.throws(() => validateUpdateShowChanges({ providerId: null }), WatchlistError);
+  assert.deepEqual(validateUpdateShowChanges({ provider: null, providerId: null }), {
+    provider: null,
+    providerId: null,
+  });
   assert.deepEqual(validateUpdateShowChanges({ season: 0, episode: 0, rating: 0, status: "Watching" }), {
     season: 0,
     episode: 0,
     rating: 0,
     status: "Watching",
   });
+});
+
+test("computes history-based statistics without dropping across seasons and preserves undated pre-upgrade progress", async (t) => {
+  const fixedNow = new Date("2026-12-23T12:00:00.000Z");
+  const store = new MemoryMultiUserWatchlist({ now: () => fixedNow });
+  const { client } = await connectInMemory(t, { store });
+
+  const preUpgrade = await success(client, "add_show", {
+    title: "Pre-Upgrade Show",
+    show_type: "anime",
+    genre: "shonen",
+    status: "Watching",
+    season: 2,
+    episode: 1,
+  });
+
+  const statsBeforeLogging = watchlistStatsSchema.parse(await success(client, "watchlist_stats"));
+  assert.equal(statsBeforeLogging.logged_episodes_watched, 0);
+  assert.equal(statsBeforeLogging.episodes_watched_this_week, 0);
+  assert.equal(statsBeforeLogging.pre_history_episodes, 1);
+  assert.equal(statsBeforeLogging.total_episodes_watched, 1);
+  assert.deepEqual(statsBeforeLogging.undated_progress, [
+    {
+      show_id: preUpgrade.id,
+      title: "Pre-Upgrade Show",
+      starting_season: 2,
+      starting_episode: 1,
+      current_season: 2,
+      current_episode: 1,
+      status: "Watching",
+    },
+  ]);
+
+  const seasonal = await success(client, "add_show", {
+    title: "Seasonal Series",
+    show_type: "tv_series",
+    genre: "sci_fi_fantasy",
+    status: "Watching",
+    season: 1,
+    episode: 12,
+  });
+
+  const movedToSeason2 = await success(client, "update_progress", {
+    entry_id: seasonal.id,
+    season: 2,
+    episode: 1,
+    watch_type: "first_watch",
+    logged_at: "2026-12-22T18:00:00Z",
+  });
+  assert.equal(showSchema.parse(movedToSeason2).episode, 1);
+
+  await success(client, "update_progress", {
+    entry_id: seasonal.id,
+    season: 1,
+    episode: 1,
+    watch_type: "rewatch",
+    logged_at: "2026-12-21T18:00:00Z",
+  });
+
+  await success(client, "update_progress", {
+    entry_id: seasonal.id,
+    season: 2,
+    episode: 2,
+    watch_type: "first_watch",
+    logged_at: "2026-12-01T18:00:00Z",
+  });
+
+  await success(client, "add_show", {
+    title: "Finished Film",
+    show_type: "movies",
+    genre: "sci_fi",
+    status: "Completed",
+  });
+
+  const stats = watchlistStatsSchema.parse(await success(client, "watchlist_stats"));
+  assert.equal(stats.total_shows, 3);
+  assert.equal(stats.completed_titles, 1);
+  assert.equal(stats.first_watch_episodes, 2);
+  assert.equal(stats.rewatches, 1);
+  assert.equal(stats.logged_episodes_watched, 3);
+  assert.equal(stats.episodes_watched_this_week, 2);
+  assert.equal(stats.pre_history_episodes, 13);
+  assert.equal(stats.total_episodes_watched, 16);
+  assert.equal(stats.undated_progress.length, 2);
+
+  await success(client, "undo_progress", { entry_id: seasonal.id });
+  const afterUndo = watchlistStatsSchema.parse(await success(client, "watchlist_stats"));
+  assert.equal(afterUndo.first_watch_episodes, 1);
+  assert.equal(afterUndo.logged_episodes_watched, 2);
+  assert.equal(afterUndo.total_episodes_watched, 15);
+});
+
+test("handles correction edge cases accurately in computeWatchlistStats", async (t) => {
+  const fixedNow = new Date("2026-12-23T12:00:00.000Z");
+  const store = new MemoryMultiUserWatchlist({ now: () => fixedNow });
+  const { client } = await connectInMemory(t, { store });
+
+  const correctedUp = await success(client, "add_show", {
+    title: "Corrected From Default",
+    show_type: "anime",
+    genre: "shonen",
+    status: "Watching",
+  });
+  await success(client, "update_progress", {
+    entry_id: correctedUp.id,
+    season: 2,
+    episode: 5,
+    watch_type: "correction",
+  });
+
+  const statsAfterUp = watchlistStatsSchema.parse(await success(client, "watchlist_stats"));
+  assert.equal(statsAfterUp.corrections_logged, 1);
+  assert.equal(statsAfterUp.logged_episodes_watched, 0);
+  assert.equal(statsAfterUp.pre_history_episodes, 5);
+  assert.equal(statsAfterUp.total_episodes_watched, 5);
+  assert.deepEqual(statsAfterUp.undated_progress, [
+    {
+      show_id: correctedUp.id,
+      title: "Corrected From Default",
+      starting_season: 2,
+      starting_episode: 5,
+      current_season: 2,
+      current_episode: 5,
+      status: "Watching",
+    },
+  ]);
+
+  await success(client, "update_progress", {
+    entry_id: correctedUp.id,
+    season: 2,
+    episode: 6,
+    watch_type: "first_watch",
+    logged_at: "2026-12-22T12:00:00Z",
+  });
+
+  const correctedDown = await success(client, "add_show", {
+    title: "Typo Corrected Down",
+    show_type: "tv_series",
+    genre: "sci_fi_fantasy",
+    status: "Watching",
+    season: 1,
+    episode: 12,
+  });
+  await success(client, "update_progress", {
+    entry_id: correctedDown.id,
+    season: 1,
+    episode: 10,
+    watch_type: "correction",
+  });
+
+  const correctedToZero = await success(client, "add_show", {
+    title: "Corrected To Zero",
+    show_type: "movies",
+    genre: "sci_fi",
+    status: "Plan to Watch",
+    season: 1,
+    episode: 4,
+  });
+  await success(client, "update_progress", {
+    entry_id: correctedToZero.id,
+    season: 1,
+    episode: 0,
+    watch_type: "correction",
+  });
+
+  const undoneThenCorrected = await success(client, "add_show", {
+    title: "Undone Then Corrected",
+    show_type: "anime",
+    genre: "seinen",
+    status: "Watching",
+    season: 1,
+    episode: 12,
+  });
+  await success(client, "update_progress", {
+    entry_id: undoneThenCorrected.id,
+    season: 1,
+    episode: 13,
+    watch_type: "first_watch",
+    logged_at: "2026-12-22T12:00:00Z",
+  });
+  await success(client, "undo_progress", { entry_id: undoneThenCorrected.id });
+  await success(client, "update_progress", {
+    entry_id: undoneThenCorrected.id,
+    season: 1,
+    episode: 10,
+    watch_type: "correction",
+  });
+
+  const combined = watchlistStatsSchema.parse(await success(client, "watchlist_stats"));
+  assert.equal(combined.first_watch_episodes, 1);
+  assert.equal(combined.logged_episodes_watched, 1);
+  assert.equal(combined.corrections_logged, 4);
+  assert.equal(combined.pre_history_episodes, 25);
+  assert.equal(combined.total_episodes_watched, 26);
+  assert.deepEqual(
+    combined.undated_progress.map((entry) => [
+      entry.title,
+      entry.starting_season,
+      entry.starting_episode,
+      entry.current_season,
+      entry.current_episode,
+    ]),
+    [
+      ["Corrected From Default", 2, 5, 2, 6],
+      ["Typo Corrected Down", 1, 10, 1, 10],
+      ["Undone Then Corrected", 1, 10, 1, 10],
+    ],
+  );
 });
 
 test("discovers all 16 tools, server instructions, 3 static resources, resource template, and 3 prompts", async (t) => {
@@ -349,6 +563,43 @@ test("searches TMDB catalog for unsaved titles, saves chosen provider ID automat
 
   await rejectTool(client, "add_from_catalog", { provider: "tmdb", provider_id: "tv:999999" });
   await rejectTool(client, "add_from_catalog", { provider: "tmdb", provider_id: "bad-id" });
+});
+
+test("search_catalog detects already_in_watchlist accurately even with more than 200 saved provider entries", async (t) => {
+  const { client, scoped } = await connectInMemory(t, { catalog: createMockTmdbCatalog() });
+
+  const oldest = await scoped.add({
+    title: "One Piece",
+    mediaType: "anime",
+    genre: "shonen",
+    status: "Watching",
+    releaseYear: 1999,
+    provider: "tmdb",
+    providerId: "tv:37854",
+  });
+
+  for (let i = 1; i <= 205; i += 1) {
+    await scoped.add({
+      title: `Saved TMDB Entry ${i}`,
+      mediaType: "movies",
+      genre: "other",
+      status: "Plan to Watch",
+      releaseYear: 2020,
+      provider: "tmdb",
+      providerId: `movie:${900000 + i}`,
+    });
+  }
+
+  const searchRes = catalogSearchResultSchema.parse(
+    await success(client, "search_catalog", { query: "One Piece" }),
+  );
+  assert.equal(searchRes.candidates.length, 2);
+  assert.equal(searchRes.candidates[0].provider_id, "tv:37854");
+  assert.equal(searchRes.candidates[0].already_in_watchlist, true);
+  assert.equal(searchRes.candidates[0].existing_entry_id, oldest.id);
+  assert.equal(searchRes.candidates[1].provider_id, "tv:111110");
+  assert.equal(searchRes.candidates[1].already_in_watchlist, false);
+  assert.equal(searchRes.candidates[1].existing_entry_id, null);
 });
 
 test("reports helpful error when catalog is unconfigured and handles TMDB HTTP failures cleanly", async (t) => {
@@ -567,6 +818,17 @@ test("distinguishes same-title adaptations via type, release year, and provider 
   assert(ambiguousPayload.follow_up_question.includes("1999"));
   assert(ambiguousPayload.follow_up_question.includes("2023"));
 
+  const ambiguousUpdate = await rejectTool(client, "update_show", {
+    title: "One Piece",
+    notes: "Ambiguous metadata edit",
+  });
+  const ambiguousUpdatePayload = JSON.parse((ambiguousUpdate.content as Array<{ text: string }>)[0].text);
+  assert.equal(ambiguousUpdatePayload.needs_confirmation, true);
+  assert.equal(ambiguousUpdatePayload.candidates.length, 2);
+  assert(ambiguousUpdatePayload.follow_up_question.includes("entry_id or provider + provider_id"));
+  assert(ambiguousUpdatePayload.follow_up_question.includes("set the new values rather than selecting"));
+  assert(!ambiguousUpdatePayload.follow_up_question.includes("specify show_type, release_year"));
+
   const matches = matchSearchResultSchema.parse(
     await success(client, "find_matches", { title: "One Piece" }),
   );
@@ -690,6 +952,8 @@ test("isolates watchlists and watch history completely between authenticated use
 
   const aliceStats = watchlistStatsSchema.parse(await success(alice.client, "watchlist_stats"));
   const bobStats = watchlistStatsSchema.parse(await success(bob.client, "watchlist_stats"));
+  assert.equal(aliceStats.pre_history_episodes, 11);
+  assert.equal(aliceStats.logged_episodes_watched, 1);
   assert.equal(aliceStats.total_episodes_watched, 12);
   assert.equal(aliceStats.average_rating, 9.5);
   assert.equal(bobStats.total_episodes_watched, 0);
@@ -819,9 +1083,11 @@ test("supports full CRUD, pagination, sorting, analytics, resources, and prompts
 
   const stats = watchlistStatsSchema.parse(await success(client, "watchlist_stats"));
   assert.equal(stats.total_shows, 3);
+  assert.equal(stats.completed_titles, 1);
   assert.equal(stats.rated_shows, 1);
   assert.equal(stats.average_rating, 9.5);
-  assert.equal(stats.total_episodes_watched, 12);
+  assert.equal(stats.logged_episodes_watched, 1);
+  assert.equal(stats.total_episodes_watched, 1);
 
   const statsRes = await client.readResource({ uri: "binge://stats" });
   assert("text" in statsRes.contents[0]);

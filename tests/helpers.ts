@@ -3,6 +3,7 @@ import {
   AmbiguousMatchError,
   buildDisambiguationQuestion,
   buildSimilarConfirmationQuestion,
+  computeWatchlistStats,
   inferWatchLogType,
   titleKey,
   validateAddShowInput,
@@ -205,9 +206,14 @@ function hasAnySelectorField(selector?: ShowSelector): boolean {
 export class MemoryMultiUserWatchlist implements MultiUserWatchlistStore {
   private nextId = 1;
   private nextEventId = 1;
-  private tick = 0;
+  private lastTimestampMs = 0;
   private readonly rows = new Map<number, StoredRow>();
   private readonly events = new Map<number, StoredEvent>();
+  private readonly clock: () => Date;
+
+  constructor(options?: { now?: () => Date }) {
+    this.clock = options?.now ?? (() => new Date());
+  }
 
   forOwner(ownerId: string): WatchlistStore {
     const validatedOwner = validateOwnerId(ownerId);
@@ -215,8 +221,13 @@ export class MemoryMultiUserWatchlist implements MultiUserWatchlistStore {
   }
 
   now(): string {
-    this.tick += 1;
-    return new Date(Date.UTC(2026, 0, 1, 0, 0, this.tick)).toISOString();
+    const currentMs = this.clock().getTime();
+    this.lastTimestampMs = currentMs > this.lastTimestampMs ? currentMs : this.lastTimestampMs + 1;
+    return new Date(this.lastTimestampMs).toISOString();
+  }
+
+  currentTime(): Date {
+    return this.clock();
   }
 
   allocateId(): number {
@@ -677,6 +688,20 @@ class ScopedMemoryWatchlist implements WatchlistStore {
     };
   }
 
+  async findByProviderIds(provider: string, providerIds: string[]): Promise<Map<string, number>> {
+    const uniqueIds = new Set(providerIds.map((id) => id.trim()).filter((id) => id.length > 0));
+    if (uniqueIds.size === 0) return new Map();
+
+    const normalizedProvider = validateProvider(provider);
+    const matches = new Map<string, number>();
+    for (const row of this.ownedRows()) {
+      if (row.provider === normalizedProvider && row.provider_id !== null && uniqueIds.has(row.provider_id)) {
+        matches.set(row.provider_id, row.id);
+      }
+    }
+    return matches;
+  }
+
   async findMatches(query: MatchQuery): Promise<MatchSearchResult> {
     const key = titleKey(query.title);
     if (!key) throw new WatchlistError("Enter a non-blank title.");
@@ -737,33 +762,36 @@ class ScopedMemoryWatchlist implements WatchlistStore {
   }
 
   async stats(): Promise<WatchlistStats> {
-    const all = this.ownedRows();
-    const rated = all.filter((show) => show.rating !== null);
-    const ratingSum = rated.reduce((sum, show) => sum + (show.rating ?? 0), 0);
-    const byStatus: Record<string, number> = {};
-    const byMediaType: Record<string, number> = {};
-    const genreCounts = new Map<string, number>();
+    const ownedShows = this.ownedRows();
+    const ownedEvents = this.ownedEvents();
+    const revertedIds = new Set(
+      ownedEvents
+        .map((event) => event.reverted_event_id)
+        .filter((id): id is number => id !== null),
+    );
 
-    for (const show of all) {
-      byStatus[show.status] = (byStatus[show.status] ?? 0) + 1;
-      byMediaType[show.type] = (byMediaType[show.type] ?? 0) + 1;
-      genreCounts.set(show.genre, (genreCounts.get(show.genre) ?? 0) + 1);
-    }
-
-    const topGenres = [...genreCounts.entries()]
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-      .slice(0, 10)
-      .map(([genre, count]) => ({ genre, count }));
-
-    return {
-      total_shows: all.length,
-      rated_shows: rated.length,
-      average_rating: rated.length ? Math.round((ratingSum / rated.length) * 100) / 100 : null,
-      total_episodes_watched: all.reduce((sum, show) => sum + show.episode, 0),
-      by_status: byStatus,
-      by_media_type: byMediaType,
-      top_genres: topGenres,
-    };
+    return computeWatchlistStats(
+      ownedShows.map((row) => ({
+        id: row.id,
+        title: row.title,
+        type: row.type,
+        genre: row.genre,
+        status: row.status,
+        season: row.season,
+        episode: row.episode,
+        rating: row.rating,
+      })),
+      ownedEvents.map((event) => ({
+        id: event.id,
+        showId: event.show_id,
+        eventType: event.event_type,
+        previousSeason: event.previous_season,
+        previousEpisode: event.previous_episode,
+        loggedAt: new Date(event.logged_at),
+        undone: revertedIds.has(event.id),
+      })),
+      this.backing.currentTime(),
+    );
   }
 
   async ping(): Promise<boolean> {

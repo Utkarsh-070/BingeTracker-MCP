@@ -7,6 +7,7 @@ import {
   AmbiguousMatchError,
   buildCatalogSelectionQuestion,
   buildDuplicateTitleConfirmationQuestion,
+  buildUpdateShowDisambiguationQuestion,
   catalogCandidateSchema,
   catalogSearchResultSchema,
   cleanTitle,
@@ -41,7 +42,7 @@ export type McpServerOptions = {
 export const SERVER_INSTRUCTIONS = [
   "When a user asks to add a title they have not saved yet (for example 'Add One Piece'), call search_catalog first if configured, show the matching candidates with title, release year, and format, ask a brief follow-up question to confirm which candidate they want, and then save it with add_from_catalog using the exact provider and provider_id.",
   "If the catalog is not configured or cannot find the title, fall back to manual entry with add_show after confirming media type and optional release year.",
-  "Use find_matches when checking titles already on the user's watchlist. When any tool returns needs_confirmation with candidates and a follow_up_question, ask the user that follow-up question and retry with entry_id, provider + provider_id, or show_type + release_year (or confirmed: true on add_show).",
+  "Use find_matches when checking titles already on the user's watchlist. When any tool returns needs_confirmation with candidates and a follow_up_question, ask the user that follow-up question and retry with entry_id, provider + provider_id, or show_type + release_year (on update_show, use entry_id or provider + provider_id since show_type and release_year set the new values; on add_show, confirmed: true also works).",
   "When logging watched episodes via update_progress, pass watch_type ('first_watch', 'rewatch', or 'correction') and an idempotency_key so retries do not create duplicate history events. Use watch_history to inspect past logs and undo_progress to revert the latest mistake while preserving the audit trail.",
   "Preserve the user's exact capitalization for display titles; never reject or alter casing on titles like 'iOS', 'IMDb', or 'Re:ZERO'.",
 ].join(" ");
@@ -201,17 +202,11 @@ export function createMcpServer(
   }, ({ query, media_type, release_year, provider, limit }) => toolResult(async () => {
     const catalog = resolveCatalog(provider);
     const cleanedQuery = cleanTitle(query);
-    const [rawCandidates, existingForProvider] = await Promise.all([
-      catalog.search({ query: cleanedQuery, media_type, release_year, limit }),
-      watchlist.list({ provider: catalog.provider, limit: 200 }),
-    ]);
-
-    const existingByProviderId = new Map<string, number>();
-    for (const item of existingForProvider.items) {
-      if (item.provider_id !== null) {
-        existingByProviderId.set(item.provider_id, item.id);
-      }
-    }
+    const rawCandidates = await catalog.search({ query: cleanedQuery, media_type, release_year, limit });
+    const existingByProviderId = await watchlist.findByProviderIds(
+      catalog.provider,
+      rawCandidates.map((candidate) => candidate.provider_id),
+    );
 
     const candidates = rawCandidates.map((candidate) => {
       const existingId = existingByProviderId.get(candidate.provider_id) ?? null;
@@ -510,7 +505,19 @@ export function createMcpServer(
       );
     }
 
-    const current = await watchlist.get({ entry_id, title, provider, provider_id });
+    let current;
+    try {
+      current = await watchlist.get({ entry_id, title, provider, provider_id });
+    } catch (error) {
+      if (error instanceof AmbiguousMatchError) {
+        throw new AmbiguousMatchError(
+          title?.trim() ?? "",
+          error.candidates,
+          buildUpdateShowDisambiguationQuestion(title?.trim() ?? "", error.candidates),
+        );
+      }
+      throw error;
+    }
     const mediaType = show_type !== undefined ? show_type.trim().toLowerCase() : current.type;
     const targetGenre = genre !== undefined ? genre : (show_type !== undefined ? "other" : current.genre);
     const genreKey = validateGenre(mediaType, targetGenre);

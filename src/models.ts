@@ -193,11 +193,31 @@ export const matchSearchResultSchema = z.object({
 
 export type MatchSearchResult = z.infer<typeof matchSearchResultSchema>;
 
+export const undatedProgressSchema = z.object({
+  show_id: z.number().int(),
+  title: z.string(),
+  starting_season: seasonSchema,
+  starting_episode: episodeSchema,
+  current_season: seasonSchema,
+  current_episode: episodeSchema,
+  status: statusSchema,
+});
+
+export type UndatedProgress = z.infer<typeof undatedProgressSchema>;
+
 export const watchlistStatsSchema = z.object({
   total_shows: z.number().int(),
+  completed_titles: z.number().int(),
   rated_shows: z.number().int(),
   average_rating: z.number().nullable(),
   total_episodes_watched: z.number().int(),
+  logged_episodes_watched: z.number().int(),
+  first_watch_episodes: z.number().int(),
+  rewatches: z.number().int(),
+  corrections_logged: z.number().int(),
+  episodes_watched_this_week: z.number().int(),
+  pre_history_episodes: z.number().int(),
+  undated_progress: z.array(undatedProgressSchema),
   by_status: z.record(z.string(), z.number().int()),
   by_media_type: z.record(z.string(), z.number().int()),
   top_genres: z.array(z.object({
@@ -207,6 +227,127 @@ export const watchlistStatsSchema = z.object({
 });
 
 export type WatchlistStats = z.infer<typeof watchlistStatsSchema>;
+
+export type StatsShowRecord = {
+  id: number;
+  title: string;
+  type: string;
+  genre: string;
+  status: Status;
+  season: number;
+  episode: number;
+  rating: number | null;
+};
+
+export type StatsEventRecord = {
+  id: number;
+  showId: number;
+  eventType: WatchEventType;
+  previousSeason: number;
+  previousEpisode: number;
+  loggedAt: Date;
+  undone: boolean;
+};
+
+export function computeWatchlistStats(
+  shows: StatsShowRecord[],
+  events: StatsEventRecord[],
+  now: Date = new Date(),
+): WatchlistStats {
+  const weekCutoffMs = now.getTime() - 7 * 24 * 60 * 60 * 1000;
+  const sortedEvents = [...events].sort((a, b) => a.id - b.id);
+  const firstWatchEventByShowId = new Map<number, StatsEventRecord>();
+
+  let firstWatchEpisodes = 0;
+  let rewatches = 0;
+  let correctionsLogged = 0;
+  let episodesWatchedThisWeek = 0;
+
+  for (const event of sortedEvents) {
+    if (event.undone || event.eventType === "undo") continue;
+
+    if (event.eventType === "first_watch") {
+      if (!firstWatchEventByShowId.has(event.showId)) {
+        firstWatchEventByShowId.set(event.showId, event);
+      }
+      firstWatchEpisodes += 1;
+      if (event.loggedAt.getTime() >= weekCutoffMs) {
+        episodesWatchedThisWeek += 1;
+      }
+    } else if (event.eventType === "rewatch") {
+      if (!firstWatchEventByShowId.has(event.showId)) {
+        firstWatchEventByShowId.set(event.showId, event);
+      }
+      rewatches += 1;
+      if (event.loggedAt.getTime() >= weekCutoffMs) {
+        episodesWatchedThisWeek += 1;
+      }
+    } else if (event.eventType === "correction") {
+      correctionsLogged += 1;
+    }
+  }
+
+  let completedTitles = 0;
+  let ratedShows = 0;
+  let ratingSum = 0;
+  let preHistoryEpisodes = 0;
+  const undatedProgress: UndatedProgress[] = [];
+  const byStatus: Record<string, number> = {};
+  const byMediaType: Record<string, number> = {};
+  const genreCounts = new Map<string, number>();
+
+  for (const show of shows) {
+    byStatus[show.status] = (byStatus[show.status] ?? 0) + 1;
+    byMediaType[show.type] = (byMediaType[show.type] ?? 0) + 1;
+    genreCounts.set(show.genre, (genreCounts.get(show.genre) ?? 0) + 1);
+
+    if (show.status === "Completed") completedTitles += 1;
+    if (show.rating !== null) {
+      ratedShows += 1;
+      ratingSum += show.rating;
+    }
+
+    const earliestWatch = firstWatchEventByShowId.get(show.id);
+    const startingSeason = earliestWatch ? earliestWatch.previousSeason : show.season;
+    const startingEpisode = earliestWatch ? earliestWatch.previousEpisode : show.episode;
+    if (startingSeason > 1 || startingEpisode > 0) {
+      preHistoryEpisodes += startingEpisode;
+      undatedProgress.push({
+        show_id: show.id,
+        title: show.title,
+        starting_season: startingSeason,
+        starting_episode: startingEpisode,
+        current_season: show.season,
+        current_episode: show.episode,
+        status: show.status,
+      });
+    }
+  }
+
+  const loggedEpisodesWatched = firstWatchEpisodes + rewatches;
+  const topGenres = [...genreCounts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 10)
+    .map(([genre, count]) => ({ genre, count }));
+
+  return {
+    total_shows: shows.length,
+    completed_titles: completedTitles,
+    rated_shows: ratedShows,
+    average_rating: ratedShows > 0 ? Math.round((ratingSum / ratedShows) * 100) / 100 : null,
+    total_episodes_watched: loggedEpisodesWatched + preHistoryEpisodes,
+    logged_episodes_watched: loggedEpisodesWatched,
+    first_watch_episodes: firstWatchEpisodes,
+    rewatches,
+    corrections_logged: correctionsLogged,
+    episodes_watched_this_week: episodesWatchedThisWeek,
+    pre_history_episodes: preHistoryEpisodes,
+    undated_progress: undatedProgress,
+    by_status: byStatus,
+    by_media_type: byMediaType,
+    top_genres: topGenres,
+  };
+}
 
 export type ShowSelector = {
   entry_id?: number;
@@ -330,6 +471,7 @@ export interface WatchlistStore {
   undoProgress(selector: ShowSelector, input?: UndoProgressInput): Promise<UndoProgressResult>;
   delete(selector: ShowSelector): Promise<Show>;
   list(filters?: ShowFilters): Promise<ShowListResult>;
+  findByProviderIds(provider: string, providerIds: string[]): Promise<Map<string, number>>;
   findMatches(query: MatchQuery): Promise<MatchSearchResult>;
   stats(): Promise<WatchlistStats>;
   ping(): Promise<boolean>;
@@ -428,6 +570,11 @@ export function buildCatalogSelectionQuestion(
 export function buildDisambiguationQuestion(queryTitle: string, candidates: Show[]): string {
   const options = candidates.map(formatCandidateLabel).join("; ");
   return `Multiple watchlist entries match '${queryTitle}': ${options}. Ask the user a follow-up question to confirm which specific entry they mean, then retry with entry_id (or specify show_type, release_year, or provider + provider_id).`;
+}
+
+export function buildUpdateShowDisambiguationQuestion(queryTitle: string, candidates: Show[]): string {
+  const options = candidates.map(formatCandidateLabel).join("; ");
+  return `Multiple watchlist entries match '${queryTitle}': ${options}. Ask the user a follow-up question to confirm which specific entry they mean, then retry update_show with entry_id or provider + provider_id (show_type and release_year on update_show set the new values rather than selecting an entry).`;
 }
 
 export function buildSimilarConfirmationQuestion(queryTitle: string, candidates: Show[]): string {
@@ -531,6 +678,9 @@ export function validateAddShowInput(input: AddShowInput): AddShowInput {
 export function validateUpdateShowChanges(changes: UpdateShowChanges): UpdateShowChanges {
   const parsed = parseOrThrow(validatedUpdateChangesSchema, changes);
   if (parsed.provider !== undefined || parsed.providerId !== undefined) {
+    if ((parsed.provider === undefined) !== (parsed.providerId === undefined)) {
+      throw new WatchlistError("Provide both provider and provider_id together, or omit both.");
+    }
     validateProviderPair(parsed.provider, parsed.providerId);
   }
   return parsed;
