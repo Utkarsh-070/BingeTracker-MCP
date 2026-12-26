@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import { test } from "node:test";
-import { Authenticator, parseApiTokens } from "../src/auth.js";
+import { buildProtectedResourceMetadata } from "../src/auth.js";
 import {
   createGracefulShutdown,
   createHttpHandler,
@@ -13,7 +13,11 @@ import {
   type HttpServerOptions,
 } from "../src/http.js";
 import { createMcpServer } from "../src/server.js";
-import { MemoryMultiUserWatchlist, testTaxonomy as taxonomy } from "./helpers.js";
+import {
+  createSupabaseTestAuth,
+  MemoryMultiUserWatchlist,
+  testTaxonomy as taxonomy,
+} from "./helpers.js";
 
 type SimulatedResponse = {
   status: number;
@@ -174,16 +178,93 @@ test("enforces host, origin, method, path, body size, JSON parsing, and /health 
 
   const tooLarge = await dispatch(handler, { body: "x".repeat(300) });
   assert.equal(tooLarge.status, 413);
+
+  const personalDiscovery = await dispatch(handler, {
+    method: "GET",
+    url: "/.well-known/oauth-protected-resource",
+  });
+  assert.equal(personalDiscovery.status, 404);
+
+  const personalConsent = await dispatch(handler, {
+    method: "GET",
+    url: "/oauth/consent?authorization_id=abc",
+  });
+  assert.equal(personalConsent.status, 404);
 });
 
-test("enforces Bearer token auth and per-owner isolation over HTTP MCP JSON-RPC", async () => {
+test("enforces Supabase JWT auth, OAuth discovery metadata, consent page, and per-owner isolation over HTTP", async () => {
   const store = new MemoryMultiUserWatchlist();
-  const tokens = parseApiTokens("alice:alice-secret-token-1234,bob:bob-secret-token-56789");
+  const supa = await createSupabaseTestAuth();
+  const aliceId = "11111111-1111-4111-8111-111111111111";
+  const bobId = "22222222-2222-4222-8222-222222222222";
+  const aliceToken = await supa.signToken({ sub: aliceId });
+  const bobToken = await supa.signToken({ sub: bobId });
+  const publicBaseUrl = "https://api.example.com";
+  const oauthProtectedResource = buildProtectedResourceMetadata(publicBaseUrl, supa.supabaseUrl);
+
   const handler = makeTestHandler(store, {
-    authenticator: new Authenticator({ mode: "token", defaultOwnerId: "local", apiTokens: tokens }),
+    authenticator: supa.authenticator,
     allowRemoteHost: true,
     allowedOrigins: ["https://client.example.com"],
+    oauthProtectedResource,
+    oauthConsent: {
+      supabaseUrl: supa.supabaseUrl,
+      publishableKey: "sb_publishable_test_123",
+    },
   });
+
+  const discoveryRoot = await dispatch(handler, {
+    method: "GET",
+    url: "/.well-known/oauth-protected-resource",
+    headers: { host: "api.example.com" },
+  });
+  assert.equal(discoveryRoot.status, 200);
+  assert.deepEqual(discoveryRoot.json(), {
+    resource: "https://api.example.com/mcp",
+    authorization_servers: [supa.issuer],
+    bearer_methods_supported: ["header"],
+    scopes_supported: ["openid", "email", "profile"],
+  });
+
+  const discoverySubpath = await dispatch(handler, {
+    method: "GET",
+    url: "/.well-known/oauth-protected-resource/mcp",
+    headers: { host: "api.example.com", origin: "https://client.example.com" },
+  });
+  assert.equal(discoverySubpath.status, 200);
+  assert.equal(discoverySubpath.headers["access-control-allow-origin"], "https://client.example.com");
+  assert.deepEqual(discoverySubpath.json(), discoveryRoot.json());
+
+  const discoveryPreflight = await dispatch(handler, {
+    method: "OPTIONS",
+    url: "/.well-known/oauth-protected-resource",
+    headers: { host: "api.example.com", origin: "https://client.example.com" },
+  });
+  assert.equal(discoveryPreflight.status, 204);
+  assert.equal(discoveryPreflight.headers["access-control-allow-methods"], "GET, OPTIONS");
+
+  const consentRes = await dispatch(handler, {
+    method: "GET",
+    url: "/oauth/consent?authorization_id=auth-req-123",
+    headers: { host: "api.example.com" },
+  });
+  assert.equal(consentRes.status, 200);
+  assert(consentRes.headers["content-type"].includes("text/html"));
+  assert.equal(consentRes.headers["x-frame-options"], "DENY");
+  assert.equal(consentRes.headers["referrer-policy"], "no-referrer");
+  assert(consentRes.headers["content-security-policy"].includes(supa.supabaseUrl));
+  assert(consentRes.body.includes("approveAuthorization"));
+  assert(consentRes.body.includes("denyAuthorization"));
+  assert(consentRes.body.includes("getAuthorizationDetails"));
+  assert(consentRes.body.includes("sb_publishable_test_123"));
+  assert(consentRes.body.includes("/\\s+/"));
+
+  const consentBadMethod = await dispatch(handler, {
+    method: "POST",
+    url: "/oauth/consent",
+    headers: { host: "api.example.com" },
+  });
+  assert.equal(consentBadMethod.status, 405);
 
   const callTool = (token: string | undefined, name: string, args: Record<string, unknown> = {}) =>
     dispatch(handler, {
@@ -202,29 +283,40 @@ test("enforces Bearer token auth and per-owner isolation over HTTP MCP JSON-RPC"
 
   const missingAuth = await callTool(undefined, "whoami");
   assert.equal(missingAuth.status, 401);
-  assert.equal(missingAuth.headers["www-authenticate"], 'Bearer realm="BingeTracker"');
+  assert.equal(
+    missingAuth.headers["www-authenticate"],
+    'Bearer realm="BingeTracker", resource_metadata="https://api.example.com/.well-known/oauth-protected-resource"',
+  );
+  assert(missingAuth.headers["access-control-expose-headers"].includes("WWW-Authenticate"));
+  assert(missingAuth.headers["access-control-expose-headers"].includes("Retry-After"));
 
-  const wrongAuth = await callTool("invalid-secret-token-9999", "whoami");
+  const wrongAuth = await callTool("invalid-jwt-token", "whoami");
   assert.equal(wrongAuth.status, 401);
+  assert(wrongAuth.headers["www-authenticate"].includes('error="invalid_token"'));
+  assert(
+    wrongAuth.headers["www-authenticate"].includes(
+      'resource_metadata="https://api.example.com/.well-known/oauth-protected-resource"',
+    ),
+  );
 
   const forbiddenOrigin = await dispatch(handler, {
     headers: {
       host: "api.example.com",
       origin: "https://untrusted.example.com",
-      authorization: "Bearer alice-secret-token-1234",
+      authorization: `Bearer ${aliceToken}`,
     },
     body: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "whoami", arguments: {} } },
   });
   assert.equal(forbiddenOrigin.status, 403);
 
-  const aliceWho = await callTool("alice-secret-token-1234", "whoami");
+  const aliceWho = await callTool(aliceToken, "whoami");
   assert.equal(aliceWho.status, 200);
   assert.deepEqual(
     (aliceWho.json() as { result: { structuredContent: unknown } }).result.structuredContent,
-    { owner_id: "alice", auth_mode: "token" },
+    { owner_id: aliceId, auth_mode: "supabase" },
   );
 
-  const aliceAdd = await callTool("alice-secret-token-1234", "add_show", {
+  const aliceAdd = await callTool(aliceToken, "add_show", {
     title: "Attack on Titan",
     show_type: "anime",
     genre: "shonen",
@@ -234,18 +326,18 @@ test("enforces Bearer token auth and per-owner isolation over HTTP MCP JSON-RPC"
   assert.equal(aliceAdd.status, 200);
   const aliceShowId = (aliceAdd.json() as { result: { structuredContent: { id: number } } }).result.structuredContent.id;
 
-  const bobList = await callTool("bob-secret-token-56789", "my_list");
+  const bobList = await callTool(bobToken, "my_list");
   assert.equal(bobList.status, 200);
   assert.equal(
     (bobList.json() as { result: { structuredContent: { total: number } } }).result.structuredContent.total,
     0,
   );
 
-  const bobSteal = await callTool("bob-secret-token-56789", "get_show", { entry_id: aliceShowId });
+  const bobSteal = await callTool(bobToken, "get_show", { entry_id: aliceShowId });
   assert.equal(bobSteal.status, 200);
   assert.equal((bobSteal.json() as { result: { isError?: boolean } }).result.isError, true);
 
-  const badProgress = await callTool("alice-secret-token-1234", "update_progress", {
+  const badProgress = await callTool(aliceToken, "update_progress", {
     entry_id: aliceShowId,
     season: 1,
     episode: -5,
@@ -255,11 +347,65 @@ test("enforces Bearer token auth and per-owner isolation over HTTP MCP JSON-RPC"
   assert.equal((badProgress.json() as { result: { isError?: boolean } }).result.isError, true);
 });
 
+test("enforces per-IP and per-account rate limiting on /mcp without throttling /health", async () => {
+  const store = new MemoryMultiUserWatchlist();
+  const supa = await createSupabaseTestAuth();
+  const aliceToken = await supa.signToken({ sub: "11111111-1111-4111-8111-111111111111" });
+  let clockMs = 1_700_000_000_000;
+
+  const handler = makeTestHandler(store, {
+    authenticator: supa.authenticator,
+    allowRemoteHost: true,
+    rateLimit: {
+      maxRequests: 3,
+      maxOwnerRequests: 2,
+      windowMs: 60_000,
+      trustProxy: true,
+      now: () => clockMs,
+    },
+  });
+
+  const callFromIp = (ip: string, token?: string) =>
+    dispatch(handler, {
+      headers: {
+        host: "api.example.com",
+        "x-forwarded-for": ip,
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+      },
+      body: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "whoami", arguments: {} } },
+    });
+
+  assert.equal((await callFromIp("203.0.113.10", aliceToken)).status, 200);
+  assert.equal((await callFromIp("203.0.113.11", aliceToken)).status, 200);
+
+  const ownerBlocked = await callFromIp("203.0.113.12", aliceToken);
+  assert.equal(ownerBlocked.status, 429);
+  assert.equal(ownerBlocked.headers["retry-after"], "60");
+
+  assert.equal((await callFromIp("198.51.100.1")).status, 401);
+  assert.equal((await callFromIp("198.51.100.1")).status, 401);
+  assert.equal((await callFromIp("198.51.100.1")).status, 401);
+  const ipBlocked = await callFromIp("198.51.100.1");
+  assert.equal(ipBlocked.status, 429);
+  assert.equal(ipBlocked.headers["x-ratelimit-remaining"], "0");
+
+  const health = await dispatch(handler, {
+    method: "GET",
+    url: "/health",
+    headers: { host: "api.example.com", "x-forwarded-for": "198.51.100.1" },
+  });
+  assert.equal(health.status, 200);
+
+  clockMs += 60_001;
+  assert.equal((await callFromIp("203.0.113.12", aliceToken)).status, 200);
+});
+
 test("handles CORS preflight and response headers for ALLOWED_ORIGINS while rejecting disallowed origins", async () => {
   const store = new MemoryMultiUserWatchlist();
-  const tokens = parseApiTokens("alice:alice-secret-token-1234");
+  const supa = await createSupabaseTestAuth();
+  const aliceToken = await supa.signToken({ sub: "11111111-1111-4111-8111-111111111111" });
   const handler = makeTestHandler(store, {
-    authenticator: new Authenticator({ mode: "token", defaultOwnerId: "local", apiTokens: tokens }),
+    authenticator: supa.authenticator,
     allowRemoteHost: true,
     allowedOrigins: ["https://client.example.com"],
   });
@@ -334,7 +480,7 @@ test("handles CORS preflight and response headers for ALLOWED_ORIGINS while reje
     headers: {
       host: "api.example.com",
       origin: "https://client.example.com",
-      authorization: "Bearer alice-secret-token-1234",
+      authorization: `Bearer ${aliceToken}`,
     },
     body: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "whoami", arguments: {} } },
   });

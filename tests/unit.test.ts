@@ -2,7 +2,13 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { Authenticator, parseApiTokens, type AuthMode } from "../src/auth.js";
+import {
+  Authenticator,
+  buildProtectedResourceMetadata,
+  buildSupabaseIssuer,
+  buildSupabaseJwksUrl,
+  type AuthMode,
+} from "../src/auth.js";
 import {
   mapTmdbGenresToTaxonomy,
   parseTmdbProviderId,
@@ -29,7 +35,12 @@ import {
   watchlistStatsSchema,
 } from "../src/models.js";
 import { createMcpServer } from "../src/server.js";
-import { createMockTmdbCatalog, MemoryMultiUserWatchlist, testTaxonomy as taxonomy } from "./helpers.js";
+import {
+  createMockTmdbCatalog,
+  createSupabaseTestAuth,
+  MemoryMultiUserWatchlist,
+  testTaxonomy as taxonomy,
+} from "./helpers.js";
 
 async function connectInMemory(
   t: TestContext,
@@ -71,79 +82,178 @@ async function rejectTool(client: Client, name: string, args: Record<string, unk
   return result;
 }
 
-test("validates configuration, TMDB settings, deployment security guardrails, and database schema extraction", () => {
+test("validates configuration, Supabase auth settings, TMDB settings, guardrails, and database schema extraction", () => {
   const cfg = loadConfig({ DATABASE_URL: "postgresql://user:pass@127.0.0.1:5432/db" });
   assert.equal(cfg.host, "127.0.0.1");
   assert.equal(cfg.port, 8000);
   assert.equal(cfg.authMode, "personal");
   assert.equal(cfg.defaultOwnerId, "local");
+  assert.equal(cfg.supabaseUrl, undefined);
+  assert.equal(cfg.publicBaseUrl, undefined);
+  assert.deepEqual(cfg.supabaseJwtAudience, ["authenticated"]);
+  assert.equal(cfg.rateLimitMaxRequests, 120);
+  assert.equal(cfg.rateLimitWindowMs, 60_000);
   assert.equal(cfg.tmdbReadAccessToken, undefined);
 
   const shared = loadConfig({
     HOST: "0.0.0.0",
     PORT: "3001",
-    DATABASE_URL: "postgres://localhost/db?schema=custom",
-    AUTH_MODE: "token",
-    API_TOKENS: "alice:alice-secret-token-1234,bob:bob-secret-token-56789",
+    DATABASE_URL: "postgres://postgres.ref:pass@aws-0-us-east-1.pooler.supabase.com:6543/postgres?pgbouncer=true&schema=custom",
+    DIRECT_URL: "postgresql://postgres.ref:pass@aws-0-us-east-1.pooler.supabase.com:5432/postgres",
+    AUTH_MODE: "supabase",
+    SUPABASE_URL: "https://myproj.supabase.co/auth/v1/",
+    SUPABASE_PUBLISHABLE_KEY: "sb_publishable_demo_123",
+    SUPABASE_JWT_AUDIENCE: "authenticated, https://mcp.example.com/mcp",
+    PUBLIC_BASE_URL: "https://mcp.example.com/mcp/",
     ALLOWED_ORIGINS: "https://app.example.com",
+    RATE_LIMIT_MAX_REQUESTS: "60",
+    RATE_LIMIT_WINDOW_MS: "30000",
     TMDB_READ_ACCESS_TOKEN: "tmdb-token-xyz",
     TMDB_BASE_URL: "https://api.themoviedb.org/3/",
   });
   assert.equal(shared.host, "0.0.0.0");
   assert.equal(shared.port, 3001);
-  assert.equal(shared.authMode, "token");
-  assert.equal(shared.apiTokens.get("alice-secret-token-1234"), "alice");
-  assert.equal(shared.apiTokens.get("bob-secret-token-56789"), "bob");
+  assert.equal(shared.authMode, "supabase");
+  assert.equal(shared.supabaseUrl, "https://myproj.supabase.co");
+  assert.equal(shared.supabasePublishableKey, "sb_publishable_demo_123");
+  assert.deepEqual(shared.supabaseJwtAudience, ["authenticated", "https://mcp.example.com/mcp"]);
+  assert.equal(shared.publicBaseUrl, "https://mcp.example.com");
+  assert.equal(shared.directUrl, "postgresql://postgres.ref:pass@aws-0-us-east-1.pooler.supabase.com:5432/postgres");
+  assert.equal(shared.rateLimitMaxRequests, 60);
+  assert.equal(shared.rateLimitWindowMs, 30_000);
   assert.deepEqual(shared.allowedOrigins, ["https://app.example.com"]);
   assert.equal(shared.tmdbReadAccessToken, "tmdb-token-xyz");
   assert.equal(shared.tmdbBaseUrl, "https://api.themoviedb.org/3");
   assert.equal(extractSchemaFromUrl(shared.databaseUrl), "custom");
   assert.equal(extractSchemaFromUrl("invalid-url"), undefined);
+  assert.equal(buildSupabaseIssuer(shared.supabaseUrl!), "https://myproj.supabase.co/auth/v1");
+  assert.equal(
+    buildSupabaseJwksUrl(shared.supabaseUrl!).toString(),
+    "https://myproj.supabase.co/auth/v1/.well-known/jwks.json",
+  );
+  assert.deepEqual(buildProtectedResourceMetadata(shared.publicBaseUrl!, shared.supabaseUrl!), {
+    resource: "https://mcp.example.com/mcp",
+    authorization_servers: ["https://myproj.supabase.co/auth/v1"],
+    bearer_methods_supported: ["header"],
+    scopes_supported: ["openid", "email", "profile"],
+  });
+
+  const localSupabase = loadConfig({
+    DATABASE_URL: "postgresql://localhost/db",
+    AUTH_MODE: "supabase",
+    SUPABASE_URL: "http://127.0.0.1:54321",
+    SUPABASE_ANON_KEY: "legacy-anon-key",
+    PUBLIC_BASE_URL: "http://127.0.0.1:8000",
+  });
+  assert.equal(localSupabase.supabasePublishableKey, "legacy-anon-key");
 
   assert.throws(
     () => loadConfig({ HOST: "0.0.0.0", DATABASE_URL: "postgresql://localhost/db" }),
     /non-loopback host/i,
   );
   assert.throws(
-    () => loadConfig({ AUTH_MODE: "token", DATABASE_URL: "postgresql://localhost/db" }),
-    /API_TOKENS/i,
+    () => loadConfig({ AUTH_MODE: "supabase", DATABASE_URL: "postgresql://localhost/db" }),
+    /SUPABASE_URL/i,
+  );
+  assert.throws(
+    () =>
+      loadConfig({
+        AUTH_MODE: "supabase",
+        SUPABASE_URL: "https://myproj.supabase.co",
+        DATABASE_URL: "postgresql://localhost/db",
+      }),
+    /PUBLIC_BASE_URL/i,
+  );
+  assert.throws(
+    () =>
+      loadConfig({
+        AUTH_MODE: "supabase",
+        SUPABASE_URL: "https://myproj.supabase.co",
+        PUBLIC_BASE_URL: "http://mcp.example.com",
+        DATABASE_URL: "postgresql://localhost/db",
+      }),
+    /https:\/\//i,
+  );
+  assert.throws(
+    () => loadConfig({ DATABASE_URL: "postgresql://localhost/db", DIRECT_URL: "mysql://localhost/db" }),
+    /DIRECT_URL/i,
   );
   assert.throws(
     () => loadConfig({ DATABASE_URL: "postgresql://localhost/db", TMDB_BASE_URL: "ftp://bad.example" }),
     /TMDB_BASE_URL/i,
   );
-  assert.throws(() => parseApiTokens("alice:short"), /at least 16 characters/i);
   assert.throws(
-    () => parseApiTokens("alice:same-secret-token-1234,bob:same-secret-token-1234"),
-    /Duplicate token/i,
+    () => loadConfig({ DATABASE_URL: "postgresql://localhost/db", RATE_LIMIT_MAX_REQUESTS: "0" }),
+    /RATE_LIMIT_MAX_REQUESTS/i,
+  );
+  assert.throws(
+    () => loadConfig({ DATABASE_URL: "postgresql://localhost/db", RATE_LIMIT_WINDOW_MS: "100" }),
+    /RATE_LIMIT_WINDOW_MS/i,
   );
   assert.throws(() => loadConfig({}), /DATABASE_URL/i);
   assert.throws(() => loadConfig({ DATABASE_URL: "sqlite://binge.db" }), /postgresql:\/\//i);
   assert.throws(() => loadConfig({ DATABASE_URL: "postgresql://localhost/db", PORT: "70000" }), /PORT/i);
 });
 
-test("authenticates personal and multi-user token modes cleanly", () => {
+test("authenticates personal mode and Supabase OAuth 2.1 ES256 JWTs via JWKS cleanly", async () => {
   const personal = new Authenticator({ mode: "personal", defaultOwnerId: "utkarsh" });
-  assert.deepEqual(personal.authenticate(undefined), {
+  assert.deepEqual(await personal.authenticate(undefined), {
     ok: true,
     identity: { ownerId: "utkarsh", authMode: "personal" },
   });
-  assert.equal(personal.authenticate("Bearer bogus-token-value-1234").ok, false);
+  assert.equal((await personal.authenticate("Bearer bogus-token-value-1234")).ok, false);
 
-  const tokens = parseApiTokens("alice:alice-secret-token-1234,bob:bob-secret-token-56789");
-  const tokenAuth = new Authenticator({ mode: "token", defaultOwnerId: "local", apiTokens: tokens });
+  const supa = await createSupabaseTestAuth();
+  const aliceId = "11111111-1111-4111-8111-111111111111";
+  const bobId = "22222222-2222-4222-8222-222222222222";
 
-  assert.equal(tokenAuth.authenticate(undefined).ok, false);
-  assert.equal(tokenAuth.authenticate("Basic dXNlcjpwYXNz").ok, false);
-  assert.equal(tokenAuth.authenticate("Bearer wrong-token-value-0000").ok, false);
-  assert.deepEqual(tokenAuth.authenticate("Bearer alice-secret-token-1234"), {
-    ok: true,
-    identity: { ownerId: "alice", authMode: "token" },
+  assert.equal((await supa.authenticator.authenticate(undefined)).ok, false);
+  assert.equal((await supa.authenticator.authenticate("Basic dXNlcjpwYXNz")).ok, false);
+  assert.equal((await supa.authenticator.authenticate("Bearer not-a-jwt")).ok, false);
+
+  const aliceToken = await supa.signToken({
+    sub: aliceId,
+    clientId: "client-claude-desktop",
+    scope: "openid email profile",
   });
-  assert.deepEqual(tokenAuth.authenticate("bearer bob-secret-token-56789"), {
+  assert.deepEqual(await supa.authenticator.authenticate(`Bearer ${aliceToken}`), {
     ok: true,
-    identity: { ownerId: "bob", authMode: "token" },
+    identity: {
+      ownerId: aliceId,
+      authMode: "supabase",
+      clientId: "client-claude-desktop",
+      scope: "openid email profile",
+    },
   });
+
+  const bobToken = await supa.signToken({ sub: bobId });
+  assert.deepEqual(await supa.authenticator.authenticate(`bearer ${bobToken}`), {
+    ok: true,
+    identity: { ownerId: bobId, authMode: "supabase" },
+  });
+
+  const expired = await supa.signToken({ sub: aliceId, expiresIn: "-5m" });
+  const expiredRes = await supa.authenticator.authenticate(`Bearer ${expired}`);
+  assert.equal(expiredRes.ok, false);
+  if (!expiredRes.ok) {
+    assert.equal(expiredRes.errorCode, "invalid_token");
+    assert.match(expiredRes.message, /expired/i);
+  }
+
+  const wrongIssuer = await supa.signToken({ sub: aliceId, iss: "https://other.supabase.co/auth/v1" });
+  assert.equal((await supa.authenticator.authenticate(`Bearer ${wrongIssuer}`)).ok, false);
+
+  const wrongAudience = await supa.signToken({ sub: aliceId, aud: "wrong-audience" });
+  assert.equal((await supa.authenticator.authenticate(`Bearer ${wrongAudience}`)).ok, false);
+
+  const missingSub = await supa.signToken({ sub: null });
+  assert.equal((await supa.authenticator.authenticate(`Bearer ${missingSub}`)).ok, false);
+
+  const wrongKey = await supa.signWithWrongKey(aliceId);
+  assert.equal((await supa.authenticator.authenticate(`Bearer ${wrongKey}`)).ok, false);
+
+  const hs256Token = await supa.signSymmetricHs256(aliceId);
+  assert.equal((await supa.authenticator.authenticate(`Bearer ${hs256Token}`)).ok, false);
 });
 
 test("preserves exact title capitalization, rejects blanks, and validates dates, progress, statuses, years, and providers", () => {
@@ -900,11 +1010,25 @@ test("rejects blank titles and invalid progress or statuses while preserving dis
 
 test("isolates watchlists and watch history completely between authenticated users sharing one store", async (t) => {
   const sharedStore = new MemoryMultiUserWatchlist();
-  const alice = await connectInMemory(t, { store: sharedStore, ownerId: "alice", authMode: "token" });
-  const bob = await connectInMemory(t, { store: sharedStore, ownerId: "bob", authMode: "token" });
+  const alice = await connectInMemory(t, {
+    store: sharedStore,
+    ownerId: "11111111-1111-4111-8111-111111111111",
+    authMode: "supabase",
+  });
+  const bob = await connectInMemory(t, {
+    store: sharedStore,
+    ownerId: "22222222-2222-4222-8222-222222222222",
+    authMode: "supabase",
+  });
 
-  assert.deepEqual(await success(alice.client, "whoami"), { owner_id: "alice", auth_mode: "token" });
-  assert.deepEqual(await success(bob.client, "whoami"), { owner_id: "bob", auth_mode: "token" });
+  assert.deepEqual(await success(alice.client, "whoami"), {
+    owner_id: "11111111-1111-4111-8111-111111111111",
+    auth_mode: "supabase",
+  });
+  assert.deepEqual(await success(bob.client, "whoami"), {
+    owner_id: "22222222-2222-4222-8222-222222222222",
+    auth_mode: "supabase",
+  });
 
   const aliceAdded = await success(alice.client, "add_show", {
     title: "Attack on Titan",

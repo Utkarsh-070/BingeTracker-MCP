@@ -156,7 +156,7 @@ export function createMcpServer(
     inputSchema: {},
     outputSchema: {
       owner_id: z.string(),
-      auth_mode: z.enum(["personal", "token"]),
+      auth_mode: z.enum(["personal", "supabase"]),
     },
     annotations: readOnly,
   }, () => toolResult(async () => ({

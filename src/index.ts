@@ -1,7 +1,7 @@
 import "dotenv/config";
 import { readFileSync } from "node:fs";
 import { z } from "zod";
-import { Authenticator } from "./auth.js";
+import { Authenticator, buildProtectedResourceMetadata, buildSupabaseIssuer } from "./auth.js";
 import { TmdbCatalogProvider } from "./catalog.js";
 import { isLoopbackHost, loadConfig } from "./config.js";
 import { createGracefulShutdown, createHttpServer } from "./http.js";
@@ -25,8 +25,24 @@ const watchlist = PrismaWatchlist.connect(config.databaseUrl);
 const authenticator = new Authenticator({
   mode: config.authMode,
   defaultOwnerId: config.defaultOwnerId,
-  apiTokens: config.apiTokens,
+  supabaseUrl: config.supabaseUrl,
+  audience: config.supabaseJwtAudience,
 });
+
+const oauthProtectedResource =
+  config.authMode === "supabase" && config.publicBaseUrl && config.supabaseUrl
+    ? buildProtectedResourceMetadata(config.publicBaseUrl, config.supabaseUrl)
+    : undefined;
+
+const oauthConsent =
+  config.authMode === "supabase" && config.supabaseUrl
+    ? {
+        supabaseUrl: config.supabaseUrl,
+        publishableKey: config.supabasePublishableKey,
+      }
+    : undefined;
+
+const allowRemoteHost = config.authMode === "supabase" || !isLoopbackHost(config.host);
 
 const http = createHttpServer(
   (identity) => createMcpServer(watchlist.forOwner(identity.ownerId), taxonomy, {
@@ -36,8 +52,15 @@ const http = createHttpServer(
   {
     authenticator,
     allowedOrigins: config.allowedOrigins,
-    allowRemoteHost: config.authMode === "token" || !isLoopbackHost(config.host),
+    allowRemoteHost,
     checkHealth: () => watchlist.ping(),
+    oauthProtectedResource,
+    oauthConsent,
+    rateLimit: {
+      maxRequests: config.rateLimitMaxRequests,
+      windowMs: config.rateLimitWindowMs,
+      trustProxy: allowRemoteHost,
+    },
   },
 );
 
@@ -47,7 +70,15 @@ http.listen(config.port, config.host, () => {
       event: "server_started",
       url: `http://${config.host}:${config.port}/mcp`,
       auth_mode: config.authMode,
-      owner_count: config.authMode === "token" ? config.apiTokens.size : 1,
+      ...(config.publicBaseUrl ? { public_base_url: config.publicBaseUrl } : {}),
+      ...(config.authMode === "supabase" && config.supabaseUrl
+        ? { supabase_issuer: buildSupabaseIssuer(config.supabaseUrl) }
+        : {}),
+      oauth_consent_enabled: Boolean(oauthConsent),
+      rate_limit: {
+        max_requests: config.rateLimitMaxRequests,
+        window_ms: config.rateLimitWindowMs,
+      },
       catalog_providers: catalog ? [catalog.provider] : [],
     }),
   );

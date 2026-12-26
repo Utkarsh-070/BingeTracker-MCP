@@ -1,12 +1,3 @@
-// IMPORTANT: Database CHECK constraints (title non-blank, season/episode ranges,
-// rating range, release_year range, provider/provider_id pairing, owner_id non-blank,
-// and idempotency_key non-blank) are managed in prisma/migrations/*.sql because
-// Prisma Schema Language does not represent SQL CHECK constraints.
-//
-// Always apply schema changes via Prisma Migrate (`npm run prisma:deploy` or
-// `npm run prisma:migrate:create` followed by reviewing the SQL). Avoid
-// `prisma db push`, which will not create those SQL CHECK constraints.
-
 generator client {
   provider        = "prisma-client"
   output          = "../src/generated/prisma"

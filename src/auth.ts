@@ -1,95 +1,121 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createRemoteJWKSet, errors as joseErrors, jwtVerify, type JWTVerifyGetKey } from "jose";
 import { ownerIdSchema } from "./models.js";
 
-export type AuthMode = "personal" | "token";
+export type AuthMode = "personal" | "supabase";
 
 export type AuthenticatedIdentity = {
   ownerId: string;
   authMode: AuthMode;
+  clientId?: string;
+  scope?: string;
 };
 
 export type AuthResult =
   | { ok: true; identity: AuthenticatedIdentity }
-  | { ok: false; status: 401; message: string };
+  | { ok: false; status: 401; message: string; errorCode?: "invalid_token" };
 
-export const MIN_TOKEN_LENGTH = 16;
+export const DEFAULT_SUPABASE_JWT_AUDIENCE = "authenticated";
 
-function hashToken(token: string): Buffer {
-  return createHash("sha256").update(token, "utf8").digest();
+export const ALLOWED_JWT_ALGORITHMS = [
+  "ES256",
+  "ES384",
+  "ES512",
+  "RS256",
+  "RS384",
+  "RS512",
+  "PS256",
+  "PS384",
+  "PS512",
+  "EdDSA",
+] as const;
+
+export type ProtectedResourceMetadata = {
+  resource: string;
+  authorization_servers: string[];
+  bearer_methods_supported: ["header"];
+  scopes_supported: string[];
+};
+
+export function normalizeSupabaseUrl(raw: string): string {
+  return raw.trim().replace(/\/+$/u, "").replace(/\/auth\/v1$/i, "");
 }
 
-export function parseApiTokens(raw: string): Map<string, string> {
-  const tokens = new Map<string, string>();
-  const trimmed = raw.trim();
-  if (!trimmed) return tokens;
-
-  for (const rawEntry of trimmed.split(",")) {
-    const entry = rawEntry.trim();
-    if (!entry) continue;
-
-    const colonIndex = entry.indexOf(":");
-    if (colonIndex <= 0 || colonIndex === entry.length - 1) {
-      throw new Error("Each API_TOKENS entry must use the format 'ownerId:token'.");
-    }
-
-    const rawOwner = entry.slice(0, colonIndex).trim();
-    const token = entry.slice(colonIndex + 1).trim();
-
-    const parsedOwner = ownerIdSchema.safeParse(rawOwner);
-    if (!parsedOwner.success) {
-      throw new Error(
-        `Invalid owner ID '${rawOwner}' in API_TOKENS: ${parsedOwner.error.issues.map((i) => i.message).join(" ")}`,
-      );
-    }
-
-    if (token.length < MIN_TOKEN_LENGTH) {
-      throw new Error(
-        `Token for owner '${parsedOwner.data}' must be at least ${MIN_TOKEN_LENGTH} characters long.`,
-      );
-    }
-    if (/\s/u.test(token)) {
-      throw new Error(`Token for owner '${parsedOwner.data}' cannot contain whitespace.`);
-    }
-    if (tokens.has(token)) {
-      throw new Error("Duplicate token found in API_TOKENS; every token must map to a unique owner.");
-    }
-
-    tokens.set(token, parsedOwner.data);
-  }
-
-  return tokens;
+export function buildSupabaseIssuer(supabaseUrl: string): string {
+  return `${normalizeSupabaseUrl(supabaseUrl)}/auth/v1`;
 }
 
-type StoredToken = {
-  ownerId: string;
-  digest: Buffer;
+export function buildSupabaseJwksUrl(supabaseUrl: string): URL {
+  return new URL(`${buildSupabaseIssuer(supabaseUrl)}/.well-known/jwks.json`);
+}
+
+export function normalizePublicBaseUrl(raw: string): string {
+  return raw.trim().replace(/\/+$/u, "").replace(/\/mcp$/i, "");
+}
+
+export function buildProtectedResourceMetadata(
+  publicBaseUrl: string,
+  supabaseUrl: string,
+): ProtectedResourceMetadata {
+  const baseUrl = normalizePublicBaseUrl(publicBaseUrl);
+  return {
+    resource: `${baseUrl}/mcp`,
+    authorization_servers: [buildSupabaseIssuer(supabaseUrl)],
+    bearer_methods_supported: ["header"],
+    scopes_supported: ["openid", "email", "profile"],
+  };
+}
+
+export type AuthenticatorOptions = {
+  mode: AuthMode;
+  defaultOwnerId: string;
+  supabaseUrl?: string;
+  audience?: string | string[];
+  jwks?: JWTVerifyGetKey;
 };
 
 export class Authenticator {
   private readonly mode: AuthMode;
   private readonly defaultOwnerId: string;
-  private readonly storedTokens: StoredToken[];
+  private readonly issuer?: string;
+  private readonly audience?: string | string[];
+  private readonly jwks?: JWTVerifyGetKey;
 
-  constructor(options: {
-    mode: AuthMode;
-    defaultOwnerId: string;
-    apiTokens?: Map<string, string>;
-  }) {
+  constructor(options: AuthenticatorOptions) {
     this.mode = options.mode;
     this.defaultOwnerId = options.defaultOwnerId;
-    this.storedTokens = [...(options.apiTokens?.entries() ?? [])].map(([token, ownerId]) => ({
-      ownerId,
-      digest: hashToken(token),
-    }));
+
+    if (options.mode === "supabase") {
+      const normalizedUrl = options.supabaseUrl ? normalizeSupabaseUrl(options.supabaseUrl) : "";
+      if (!normalizedUrl) {
+        throw new Error("Supabase authentication requires supabaseUrl.");
+      }
+      this.issuer = buildSupabaseIssuer(normalizedUrl);
+      this.jwks = options.jwks ?? createRemoteJWKSet(buildSupabaseJwksUrl(normalizedUrl));
+      const audience = options.audience;
+      if (Array.isArray(audience)) {
+        this.audience = audience.length > 0 ? audience : [DEFAULT_SUPABASE_JWT_AUDIENCE];
+      } else if (typeof audience === "string" && audience.trim() !== "") {
+        this.audience = audience.trim();
+      } else {
+        this.audience = [DEFAULT_SUPABASE_JWT_AUDIENCE];
+      }
+    }
   }
 
-  authenticate(authorizationHeader: string | undefined): AuthResult {
+  async authenticate(authorizationHeader: string | undefined): Promise<AuthResult> {
     const hasHeader = authorizationHeader !== undefined && authorizationHeader.trim() !== "";
 
-    if (this.mode === "personal" && !hasHeader) {
+    if (this.mode === "personal") {
+      if (!hasHeader) {
+        return {
+          ok: true,
+          identity: { ownerId: this.defaultOwnerId, authMode: "personal" },
+        };
+      }
       return {
-        ok: true,
-        identity: { ownerId: this.defaultOwnerId, authMode: "personal" },
+        ok: false,
+        status: 401,
+        message: "Bearer token authentication is not enabled in personal mode.",
       };
     }
 
@@ -106,37 +132,78 @@ export class Authenticator {
       return {
         ok: false,
         status: 401,
+        errorCode: "invalid_token",
         message: "Malformed Authorization header. Expected 'Authorization: Bearer <token>'.",
       };
     }
 
-    if (this.storedTokens.length === 0) {
+    if (!this.jwks || !this.issuer) {
       return {
         ok: false,
         status: 401,
-        message: "Bearer token authentication is not configured on this server.",
+        message: "Supabase authentication is not configured on this server.",
       };
     }
 
-    const presentedDigest = hashToken(match[1]);
-    let matchedOwner: string | null = null;
-    for (const entry of this.storedTokens) {
-      if (timingSafeEqual(presentedDigest, entry.digest)) {
-        matchedOwner = entry.ownerId;
+    try {
+      const { payload } = await jwtVerify(match[1], this.jwks, {
+        issuer: this.issuer,
+        audience: this.audience,
+        algorithms: [...ALLOWED_JWT_ALGORITHMS],
+      });
+
+      const sub = typeof payload.sub === "string" ? payload.sub.trim() : "";
+      const parsedOwner = ownerIdSchema.safeParse(sub);
+      if (!parsedOwner.success) {
+        return {
+          ok: false,
+          status: 401,
+          errorCode: "invalid_token",
+          message: "Access token is missing a valid subject claim.",
+        };
       }
-    }
 
-    if (matchedOwner === null) {
+      const clientId =
+        typeof payload.client_id === "string" && payload.client_id.trim() !== ""
+          ? payload.client_id.trim()
+          : undefined;
+      const scope =
+        typeof payload.scope === "string" && payload.scope.trim() !== ""
+          ? payload.scope.trim()
+          : undefined;
+
+      return {
+        ok: true,
+        identity: {
+          ownerId: parsedOwner.data,
+          authMode: "supabase",
+          ...(clientId ? { clientId } : {}),
+          ...(scope ? { scope } : {}),
+        },
+      };
+    } catch (error) {
+      if (error instanceof joseErrors.JWTExpired) {
+        return {
+          ok: false,
+          status: 401,
+          errorCode: "invalid_token",
+          message: "Access token has expired.",
+        };
+      }
+      if (error instanceof joseErrors.JWTClaimValidationFailed) {
+        return {
+          ok: false,
+          status: 401,
+          errorCode: "invalid_token",
+          message: "Access token failed issuer or audience validation.",
+        };
+      }
       return {
         ok: false,
         status: 401,
-        message: "Invalid bearer token.",
+        errorCode: "invalid_token",
+        message: "Invalid access token.",
       };
     }
-
-    return {
-      ok: true,
-      identity: { ownerId: matchedOwner, authMode: this.mode },
-    };
   }
 }

@@ -1,3 +1,5 @@
+import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
+import { Authenticator, buildSupabaseIssuer } from "../src/auth.js";
 import { TmdbCatalogProvider } from "../src/catalog.js";
 import {
   AmbiguousMatchError,
@@ -857,4 +859,88 @@ class ScopedMemoryWatchlist implements WatchlistStore {
     }
     return matches[0];
   }
+}
+
+export async function createSupabaseTestAuth(options?: {
+  supabaseUrl?: string;
+  audience?: string | string[];
+}) {
+  const supabaseUrl = options?.supabaseUrl ?? "https://demo-project.supabase.co";
+  const issuer = buildSupabaseIssuer(supabaseUrl);
+  const defaultAudience = Array.isArray(options?.audience)
+    ? (options.audience[0] ?? "authenticated")
+    : (options?.audience ?? "authenticated");
+
+  const { privateKey, publicKey } = await generateKeyPair("ES256");
+  const { privateKey: wrongPrivateKey } = await generateKeyPair("ES256");
+  const publicJwk = await exportJWK(publicKey);
+  publicJwk.kid = "test-es256-key-1";
+  publicJwk.alg = "ES256";
+  publicJwk.use = "sig";
+
+  const jwks = createLocalJWKSet({ keys: [publicJwk] });
+  const authenticator = new Authenticator({
+    mode: "supabase",
+    defaultOwnerId: "local",
+    supabaseUrl,
+    audience: options?.audience,
+    jwks,
+  });
+
+  async function signToken(claims?: {
+    sub?: string | null;
+    iss?: string;
+    aud?: string | string[];
+    expiresIn?: string;
+    clientId?: string;
+    scope?: string;
+  }): Promise<string> {
+    const payload: Record<string, unknown> = {};
+    if (claims?.clientId !== undefined) payload.client_id = claims.clientId;
+    if (claims?.scope !== undefined) payload.scope = claims.scope;
+
+    const builder = new SignJWT(payload)
+      .setProtectedHeader({ alg: "ES256", kid: "test-es256-key-1" })
+      .setIssuer(claims?.iss ?? issuer)
+      .setAudience(claims?.aud ?? defaultAudience)
+      .setIssuedAt()
+      .setExpirationTime(claims?.expiresIn ?? "1h");
+
+    if (claims?.sub !== null) {
+      builder.setSubject(claims?.sub ?? "11111111-1111-4111-8111-111111111111");
+    }
+
+    return builder.sign(privateKey);
+  }
+
+  async function signWithWrongKey(sub: string): Promise<string> {
+    return new SignJWT({})
+      .setProtectedHeader({ alg: "ES256", kid: "test-es256-key-1" })
+      .setIssuer(issuer)
+      .setAudience(defaultAudience)
+      .setSubject(sub)
+      .setIssuedAt()
+      .setExpirationTime("1h")
+      .sign(wrongPrivateKey);
+  }
+
+  async function signSymmetricHs256(sub: string): Promise<string> {
+    return new SignJWT({})
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer(issuer)
+      .setAudience(defaultAudience)
+      .setSubject(sub)
+      .setIssuedAt()
+      .setExpirationTime("1h")
+      .sign(new TextEncoder().encode("super-secret-symmetric-key-for-test-only"));
+  }
+
+  return {
+    supabaseUrl,
+    issuer,
+    authenticator,
+    signToken,
+    signWithWrongKey,
+    signSymmetricHs256,
+  };
 }

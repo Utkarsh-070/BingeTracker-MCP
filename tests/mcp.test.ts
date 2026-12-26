@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import pg from "pg";
-import { Authenticator, parseApiTokens } from "../src/auth.js";
+import { buildProtectedResourceMetadata } from "../src/auth.js";
 import type { CatalogProvider } from "../src/catalog.js";
 import { createHttpServer, host, type HttpServerOptions } from "../src/http.js";
 import {
@@ -20,7 +20,11 @@ import {
 } from "../src/models.js";
 import { createMcpServer } from "../src/server.js";
 import { PrismaWatchlist } from "../src/watchlist.js";
-import { createMockTmdbCatalog, testTaxonomy as taxonomy } from "./helpers.js";
+import {
+  createMockTmdbCatalog,
+  createSupabaseTestAuth,
+  testTaxonomy as taxonomy,
+} from "./helpers.js";
 
 const migrationsDir = new URL("../../prisma/migrations/", import.meta.url);
 const migrationSqlFiles = readdirSync(migrationsDir, { withFileTypes: true })
@@ -29,7 +33,10 @@ const migrationSqlFiles = readdirSync(migrationsDir, { withFileTypes: true })
   .sort()
   .map((dirName) => readFileSync(new URL(`${dirName}/migration.sql`, migrationsDir), "utf8"));
 
-const dbUrl = process.env.TEST_DATABASE_URL?.trim() || process.env.DATABASE_URL?.trim();
+const dbUrl =
+  process.env.TEST_DATABASE_URL?.trim() ||
+  process.env.DIRECT_URL?.trim() ||
+  process.env.DATABASE_URL?.trim();
 
 let probePromise: Promise<boolean> | undefined;
 
@@ -376,14 +383,25 @@ test("rejects invalid progress and statuses at MCP and repository layers while k
   assert.deepEqual(await success(ctx.client, "my_list"), before);
 });
 
-test("enforces authenticated per-user isolation in PostgreSQL token mode", async (t) => {
-  const tokens = parseApiTokens("alice:alice-secret-token-1234,bob:bob-secret-token-56789");
+test("enforces authenticated per-user isolation in PostgreSQL Supabase OAuth mode", async (t) => {
+  const supa = await createSupabaseTestAuth();
+  const aliceId = "11111111-1111-4111-8111-111111111111";
+  const bobId = "22222222-2222-4222-8222-222222222222";
+  const aliceToken = await supa.signToken({ sub: aliceId });
+  const bobToken = await supa.signToken({ sub: bobId });
+  const oauthProtectedResource = buildProtectedResourceMetadata("https://mcp.example.com", supa.supabaseUrl);
+
   const server = await setupServer(t, {
     http: {
-      authenticator: new Authenticator({ mode: "token", defaultOwnerId: "local", apiTokens: tokens }),
+      authenticator: supa.authenticator,
+      oauthProtectedResource,
     },
   });
   if (!server) return;
+
+  const discoveryRes = await fetch(new URL("/.well-known/oauth-protected-resource", server.url));
+  assert.equal(discoveryRes.status, 200);
+  assert.deepEqual(await discoveryRes.json(), oauthProtectedResource);
 
   const unauthRes = await fetch(server.url, {
     method: "POST",
@@ -391,12 +409,17 @@ test("enforces authenticated per-user isolation in PostgreSQL token mode", async
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
   });
   assert.equal(unauthRes.status, 401);
+  assert(
+    unauthRes.headers.get("www-authenticate")?.includes(
+      'resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource"',
+    ),
+  );
 
-  const alice = await connectClient(t, server.url, "alice-secret-token-1234");
-  const bob = await connectClient(t, server.url, "bob-secret-token-56789");
+  const alice = await connectClient(t, server.url, aliceToken);
+  const bob = await connectClient(t, server.url, bobToken);
 
-  assert.deepEqual(await success(alice, "whoami"), { owner_id: "alice", auth_mode: "token" });
-  assert.deepEqual(await success(bob, "whoami"), { owner_id: "bob", auth_mode: "token" });
+  assert.deepEqual(await success(alice, "whoami"), { owner_id: aliceId, auth_mode: "supabase" });
+  assert.deepEqual(await success(bob, "whoami"), { owner_id: bobId, auth_mode: "supabase" });
 
   const aliceShow = await success(alice, "add_show", {
     title: "Attack on Titan",

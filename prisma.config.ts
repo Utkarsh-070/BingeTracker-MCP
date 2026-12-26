@@ -7,6 +7,9 @@ export default defineConfig({
     path: "prisma/migrations",
   },
   datasource: {
-    url: process.env.DATABASE_URL ?? "postgresql://postgres:postgres@127.0.0.1:5432/bingetracker?schema=public",
+    url:
+      process.env.DIRECT_URL?.trim() ||
+      process.env.DATABASE_URL?.trim() ||
+      "postgresql://postgres:postgres@127.0.0.1:5432/bingetracker?schema=public",
   },
 });

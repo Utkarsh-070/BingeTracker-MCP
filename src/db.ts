@@ -18,13 +18,24 @@ export function extractSchemaFromUrl(databaseUrl: string): string | undefined {
   }
 }
 
+export const DEFAULT_POOL_MAX = 10;
+export const DEFAULT_CONNECTION_TIMEOUT_MS = 10_000;
+export const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
+
 export function createPrismaClient(
   databaseUrl: string,
-  options?: { schema?: string; max?: number },
+  options?: {
+    schema?: string;
+    max?: number;
+    connectionTimeoutMillis?: number;
+    idleTimeoutMillis?: number;
+  },
 ): DatabaseHandle {
   const pool = new pg.Pool({
     connectionString: databaseUrl,
-    max: options?.max ?? 10,
+    max: options?.max ?? DEFAULT_POOL_MAX,
+    connectionTimeoutMillis: options?.connectionTimeoutMillis ?? DEFAULT_CONNECTION_TIMEOUT_MS,
+    idleTimeoutMillis: options?.idleTimeoutMillis ?? DEFAULT_IDLE_TIMEOUT_MS,
   });
   pool.on("error", (error) => {
     console.error("PostgreSQL pool error:", error);
